@@ -1,14 +1,22 @@
 #include <Arduino.h>
+
+// ---- Feature switches (set to 0 to rule a feature out when hunting a problem) ----
+#define ENABLE_OTA        1   // browser firmware update at /update
+#define ENABLE_AUX        1   // AUX outputs GPIO5 / GPIO4 (pins are only touched when used)
+#define ENABLE_CRSF_SPEED 1   // send speed to the radio as CRSF GPS frame (sensor "GSpd", km/h)
+
 #include <stdarg.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
+#if ENABLE_OTA
 #include <ESP8266HTTPUpdateServer.h>
+#endif
 #include <WebSocketsServer.h>
 #include <SoftwareSerial.h>
 #include <LittleFS.h>
 
 // ============================================================================
-// KART OS v4.0
+// KART OS v4.2
 // ============================================================================
 // BOOT-SICHERE PIN-DEFINITIONEN (ESP8266 NodeMCU v3 / Wemos D1 Mini)
 // Hardware UART0 (nach Serial.swap()):
@@ -32,6 +40,7 @@
 #define WEB_TIMEOUT_MS      350    // Web-Heartbeat
 #define RC_CHAN_TIMEOUT_MS  400    // CRSF-Kanaele muessen frischer sein
 #define STM_TIMEOUT_MS      600    // Board-Antwort
+#define REV_SWITCH_MAX_KMH  2.0f   // Rueckwaerts-Schalter wird nur unter dieser Geschwindigkeit uebernommen
 
 #define LOG_LINES  24
 #define LOG_LEN    78
@@ -40,7 +49,9 @@
 
 SoftwareSerial stmSerial;
 ESP8266WebServer server(80);
+#if ENABLE_OTA
 ESP8266HTTPUpdateServer httpUpdater;
+#endif
 WebSocketsServer webSocket(81);
 
 // ============================================================================
@@ -235,6 +246,7 @@ uint16_t computeFrameChecksum(uint8_t mode, const uint8_t *frameBytes, uint8_t t
 #define CRSF_FRAMETYPE_BATTERY      0x08
 #define CRSF_FRAMETYPE_LINK_STATS   0x14
 #define CRSF_FRAMETYPE_RC_CHANNELS  0x16
+#define CRSF_FRAMETYPE_GPS          0x02
 
 uint8_t  crsfBuf[64];
 uint8_t  crsfIdx = 0;
@@ -390,6 +402,10 @@ struct RuntimeState {
   bool     limpActive      = false;
   uint32_t lastActivityMs  = 0;
 
+  // Rueckwaerts-Sperre: Fahrtrichtung wird nur nahe Stillstand gewechselt
+  bool     revEngaged      = false; // aktuell gueltige Richtung (true = rueckwaerts)
+  bool     revPending      = false; // Schalter steht anders als revEngaged -> es wird gebremst
+
   int16_t  targetSpeed     = 0;
   int16_t  targetSteer     = 0;
   int16_t  outSpeed        = 0;
@@ -475,7 +491,7 @@ static uint32_t logSentSeq = 0;     // lines already broadcast to clients
 static int8_t   termClient = -1;
 
 // Terminal replies are queued and sent one per tick (never in a burst inside the WS callback)
-#define TERMQ_N 16
+#define TERMQ_N 12
 static char     termQ[TERMQ_N][TERM_LEN];
 static int8_t   termQClient[TERMQ_N];
 static uint8_t  termQHead = 0, termQTail = 0;
@@ -486,6 +502,10 @@ static uint32_t backlogSeq = 0, backlogEnd = 0;
 
 // Main-loop stall statistics (see runControlTasks)
 static uint32_t stallCount = 0, maxStallMs = 0;
+// WebSocket send timing (a blocking send freezes the whole loop)
+static uint32_t telemSlow = 0, telemSlowMaxMs = 0, minHeap = 0xFFFFFFFFUL;
+static uint32_t fastIntervalMs = 60;
+static uint32_t lastSlowMs = 0;
 
 // Escape " and \ for JSON strings
 static void jsonEscape(const char *src, char *dst, size_t dstLen) {
@@ -505,7 +525,7 @@ static void wsSendLine(int8_t client, const char *type, const char *line) {
   jsonEscape(line, esc, sizeof(esc));
   snprintf(buf, sizeof(buf), "{\"type\":\"%s\",\"t\":\"%s\"}", type, esc);
   if (client < 0) {
-    if (webSocket.connectedClients() > 0 && ESP.getFreeHeap() > 10000) webSocket.broadcastTXT(buf);
+    if (webSocket.connectedClients() > 0 && ESP.getFreeHeap() > 8000) webSocket.broadcastTXT(buf);
   } else {
     webSocket.sendTXT((uint8_t)client, buf);
   }
@@ -553,7 +573,7 @@ static void flushOutput(bool force) {
   }
   if (!force) {
     if ((now - lastMs) < 12) return;
-    if (ESP.getFreeHeap() < 9000) return;
+    if (ESP.getFreeHeap() < 8000) return;
   }
   lastMs = now;
   uint8_t budget = force ? 60 : 1;
@@ -695,6 +715,26 @@ void sendCrsfBatteryTelemetry() {
 
   Serial1.write(pkt, sizeof(pkt));
 }
+
+#if ENABLE_CRSF_SPEED
+// Standard CRSF GPS frame: lat/lon = 0, ground speed in km/h * 10 (shows up as sensor "GSpd")
+void sendCrsfSpeedTelemetry() {
+  int gs = (int)(state.speedKmh * 10.0f + 0.5f);
+  if (gs < 0) gs = 0;
+  if (gs > 65535) gs = 65535;
+  uint8_t pkt[19];
+  memset(pkt, 0, sizeof(pkt));
+  pkt[0]  = CRSF_SYNC_BYTE;
+  pkt[1]  = 17;
+  pkt[2]  = CRSF_FRAMETYPE_GPS;
+  pkt[11] = (gs >> 8) & 0xFF;
+  pkt[12] = gs & 0xFF;
+  pkt[15] = (1000 >> 8) & 0xFF;      // altitude 0 m (offset +1000)
+  pkt[16] = 1000 & 0xFF;
+  pkt[18] = crsfCrc8(&pkt[2], 16);
+  Serial1.write(pkt, sizeof(pkt));
+}
+#endif
 
 // ============================================================================
 // STM32 / GD32 UART KOMMUNIKATION & TELEMETRIE
@@ -1082,8 +1122,30 @@ void updateControlAndFailsafe(float dtSec) {
       normThr = mapChannelNorm(cfg.chThr, cfg.thrBidirectional, cfg.invThr, 0);
       normStr = mapChannelNorm(cfg.chSteer, true, cfg.invSteer, ext.steerTrimUs);
 
-      if (!cfg.thrBidirectional && chHigh(cfg.chReverse)) {
-        normThr = -normThr;
+      if (!cfg.thrBidirectional) {
+        // Rueckwaerts-Sperre: Richtungswechsel nur unter REV_SWITCH_MAX_KMH.
+        // Wird der Schalter bei Fahrt umgelegt, gibt es kein Gas (Board bremst
+        // ueber ELECTRIC_BRAKE), bis das Kart langsam genug ist.
+        bool revReq = chHigh(cfg.chReverse);
+        if (revReq != state.revEngaged) {
+          if (stmFresh && state.speedKmh < REV_SWITCH_MAX_KMH) {
+            state.revEngaged = revReq;
+            if (state.revPending) klog("Direction change done: %s", revReq ? "REVERSE" : "FORWARD");
+            state.revPending = false;
+          } else {
+            if (!state.revPending) klog("Direction change blocked at %.1f km/h - braking", state.speedKmh);
+            state.revPending = true;
+          }
+        } else if (state.revPending) {
+          state.revPending = false;
+          klog("Direction change cancelled");
+        }
+
+        if (state.revPending) {
+          normThr = 0.0f;                    // kein Gas -> Bremszone
+        } else if (state.revEngaged) {
+          normThr = -normThr;
+        }
       }
       if (chHigh(cfg.chBrake)) {
         brakeActive = true;
@@ -1490,6 +1552,7 @@ static void termHelp() {
   tprintf("  aux1 on|off | aux2 on|off");
   tprintf("  get [key] | set <key> <value> | save");
   tprintf("  factory confirm | reboot");
+  tprintf("  crashlog [clear]");
   tprintf("Keys: wheel vcal dead steerred trim tx crc baud proto");
   tprintf("  limitmin batwarn batcut batlimp idle aux1auto aux1inv aux2inv");
   tprintf("  ssid pass apssid appass (reboot needed)");
@@ -1546,6 +1609,53 @@ static void termSet(const char *key, const char *val) {
   tprintf("Unknown key: %s (help)", key);
 }
 
+// ---- persistent crash / reset log (/crash.log, survives reboots) ----
+static const char *resetReasonName(uint32_t r) {
+  switch (r) {
+    case 0: return "POWER-ON/BROWNOUT";
+    case 1: return "HW-WDT";
+    case 2: return "EXCEPTION";
+    case 3: return "SOFT-WDT";
+    case 4: return "SOFT-RESTART";
+    case 5: return "DEEP-SLEEP";
+    case 6: return "EXT-RESET";
+    default: return "?";
+  }
+}
+
+static void appendCrashLog(const rst_info *ri) {
+  if (!ri) return;
+  if (ri->reason == 4 || ri->reason == 6) return;       // our own reboots / reset button: not interesting
+  char line[100];
+  snprintf(line, sizeof(line), "%s exc=%u epc1=0x%08X vaddr=0x%08X\n", resetReasonName(ri->reason),
+           (unsigned)ri->exccause, (unsigned)ri->epc1, (unsigned)ri->excvaddr);
+  File f = LittleFS.open("/crash.log", "a");
+  if (!f) return;
+  if (f.size() > 700) {                                 // keep the file small
+    f.close();
+    LittleFS.remove("/crash.log");
+    f = LittleFS.open("/crash.log", "a");
+    if (!f) return;
+  }
+  f.print(line);
+  f.close();
+}
+
+static void termCrashLog(bool clearIt) {
+  if (clearIt) { LittleFS.remove("/crash.log"); tprintf("crash log cleared"); return; }
+  File f = LittleFS.open("/crash.log", "r");
+  if (!f) { tprintf("no crash log (no resets recorded)"); return; }
+  char b[100];
+  uint8_t n = 0;
+  while (f.available() && n < 10) {
+    size_t k = f.readBytesUntil('\n', b, sizeof(b) - 1);
+    b[k] = '\0';
+    if (k) { tprintf("%s", b); n++; }
+  }
+  f.close();
+  if (!n) tprintf("crash log is empty");
+}
+
 static void execCommand(uint8_t num, const char *line) {
   termClient = (int8_t)num;
 
@@ -1581,6 +1691,9 @@ static void execCommand(uint8_t num, const char *line) {
             (unsigned long)(millis() / 1000UL));
     tprintf("Reset: %s  Loop stalls: %lu (max %lu ms)", ESP.getResetReason().c_str(),
             (unsigned long)stallCount, (unsigned long)maxStallMs);
+    tprintf("WS slow: %lu (max %lu ms, interval %lu ms)  Min heap %u  Min stack %u",
+            (unsigned long)telemSlow, (unsigned long)telemSlowMaxMs, (unsigned long)fastIntervalMs,
+            (unsigned)minHeap, (unsigned)ESP.getFreeContStack());
     {
       const rst_info *ri = ESP.getResetInfoPtr();
       if (ri && ri->reason >= 1 && ri->reason <= 3) {
@@ -1649,6 +1762,8 @@ static void execCommand(uint8_t num, const char *line) {
   } else if (!strcmp(cmd, "reboot")) {
     if (isArmed()) tprintf("Error: ARMED");
     else { tprintf("Rebooting..."); flushOutput(true); doReboot(); }
+  } else if (!strcmp(cmd, "crashlog")) {
+    termCrashLog(!strcmp(a1, "clear"));
   } else if (!strcmp(cmd, "clear")) {
     // wird im Browser lokal ausgefuehrt
   } else {
@@ -1822,7 +1937,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <body>
 
 <header>
-  <div class="brand">KART<span>OS</span> // v4.1</div>
+  <div class="brand">KART<span>OS</span> // v4.2</div>
   <div class="badges">
     <span id="bWs" class="badge">WS: --</span>
     <span id="bRc" class="badge">ELRS: --</span>
@@ -2221,6 +2336,7 @@ let lastRenderSpd = null, lastRenderStr = null, lastRenderKmh = null;
 let barScaleSpd = 1000, barScaleStr = 1000;
 
 let lastSpd = 0, lastPow = 0, lastAux1 = 0;
+let lastFastAt = 0;
 const chS = [], chW = [];
 const CH_N = 240;
 
@@ -2264,6 +2380,9 @@ function initUi() {
   connectWs();
   setInterval(sendWebDriveTick, 40);
   setInterval(sampleChart, 250);
+  setInterval(() => {
+    if (ws && ws.readyState === 1 && lastFastAt && Date.now() - lastFastAt > 1500) setBadge('bWs', 'WS: NO DATA', 'warn');
+  }, 500);
   requestAnimationFrame(renderLoop60Fps);
 
   document.addEventListener('visibilitychange', () => { if (document.hidden && webArmed) disarmWeb(); });
@@ -2344,6 +2463,8 @@ function setBadge(id, txt, cls) {
 }
 
 function updateFastTelemetry(d) {
+  lastFastAt = Date.now();
+  setBadge('bWs', 'WS: OK', 'ok');
   setBadge('bRc', d.rcOk ? `ELRS: ${d.lq}%` : 'ELRS: OFF', d.rcOk ? 'ok' : 'warn');
   setBadge('bStm', d.stmOk ? 'BOARD: OK' : 'BOARD: WAIT', d.stmOk ? 'ok' : 'warn');
   setBadge('bArm', d.kill ? 'KILL' : (d.armed ? 'ARMED' : 'LOCKED'), d.kill ? 'err' : (d.armed ? 'err' : ''));
@@ -2782,7 +2903,7 @@ void sendProfilesJson(uint8_t clientNum) {
 
 void broadcastFastTelemetry() {
   if (webSocket.connectedClients() == 0) return;
-  if (ESP.getFreeHeap() < 12000) return; // Heap-Schutz bei schlechtem WLAN-Signal
+  if (ESP.getFreeHeap() < 9000) return; // heap protection
 
   uint32_t now = millis();
   bool stmOk = (state.stmRxFrames > 0) && ((now - state.lastStmRxMs) < STM_TIMEOUT_MS);
@@ -2809,7 +2930,7 @@ void broadcastFastTelemetry() {
 void broadcastDebugTelemetry() {
   if (webSocket.connectedClients() == 0) return;
   if (state.uiActiveTab != 1 && state.uiActiveTab != 3) return;
-  if (ESP.getFreeHeap() < 14000) return;
+  if (ESP.getFreeHeap() < 10000) return;
 
   static char hexStr[32];
   snprintf(hexStr, sizeof(hexStr), "%02X %02X %02X %02X %02X %02X %02X %02X",
@@ -3081,11 +3202,17 @@ void updateStatusLed() {
 }
 
 static void applyAuxOutputs() {
-  static int8_t l1 = -1, l2 = -1;
-  bool lv1 = (state.aux1On != ext.aux1Inv);   // Inv = aktiv LOW
+#if ENABLE_AUX
+  static bool    ready1 = false, ready2 = false;
+  static int8_t  l1 = -1, l2 = -1;
+  bool lv1 = (state.aux1On != ext.aux1Inv);   // Inv = active LOW
   bool lv2 = (state.aux2On != ext.aux2Inv);
-  if (l1 != (int8_t)lv1) { l1 = (int8_t)lv1; digitalWrite(PIN_AUX1, lv1 ? HIGH : LOW); }
-  if (l2 != (int8_t)lv2) { l2 = (int8_t)lv2; digitalWrite(PIN_AUX2, lv2 ? HIGH : LOW); }
+  // A pin is only configured as output once it is really needed (keeps GPIO5/GPIO4 free for other uses)
+  if (!ready1 && (state.aux1On || ext.aux1Inv)) { pinMode(PIN_AUX1, OUTPUT); ready1 = true; l1 = -1; }
+  if (!ready2 && (state.aux2On || ext.aux2Inv)) { pinMode(PIN_AUX2, OUTPUT); ready2 = true; l2 = -1; }
+  if (ready1 && l1 != (int8_t)lv1) { l1 = (int8_t)lv1; digitalWrite(PIN_AUX1, lv1 ? HIGH : LOW); }
+  if (ready2 && l2 != (int8_t)lv2) { l2 = (int8_t)lv2; digitalWrite(PIN_AUX2, lv2 ? HIGH : LOW); }
+#endif
 }
 
 // ============================================================================
@@ -3106,11 +3233,13 @@ static void runControlTasks() {
     state.stmBytesPerSec = state.stmBytesTotal - lastBytes;
     lastBytes = state.stmBytesTotal;
     lastBpsMs = now;
+    uint32_t h = ESP.getFreeHeap();
+    if (h < minHeap) minHeap = h;
   }
 
   if (now - lastCtrlMs >= cfg.txIntervalMs) {
     uint32_t gap = now - lastCtrlMs;
-    bool stalled = (lastCtrlMs != 0) && (gap > 150);
+    bool stalled = (lastCtrlMs != 0) && (gap > (uint32_t)(cfg.txIntervalMs * 3U + 100U));
     float dt = (gap > 200) ? 0.2f : (gap / 1000.0f);
     lastCtrlMs = now;
     if (stalled) {
@@ -3120,6 +3249,15 @@ static void runControlTasks() {
       stallCount++;
       if (gap > maxStallMs) maxStallMs = gap;
       klog("Loop stall %lu ms - output reset", (unsigned long)gap);
+      if (gap > 400 && isArmed()) {
+        // The board has already braked by itself. Do not let it "wake up" and accelerate:
+        // the driver has to arm again on purpose.
+        state.rcArmed         = false;
+        state.armSwitchWasLow = false;
+        state.webArmed        = false;
+        state.webLock         = true;
+        klog("Disarmed after loop stall - arm again");
+      }
     }
     updateControlAndFailsafe(dt);
     if (!receivingFrame && (now - lastStmByteMs) >= 4 && (now - lastStmTxMs) >= cfg.txIntervalMs) {
@@ -3130,10 +3268,31 @@ static void runControlTasks() {
   if (now - lastCrsfTx >= 200) {
     lastCrsfTx = now;
     sendCrsfBatteryTelemetry();
+#if ENABLE_CRSF_SPEED
+    sendCrsfSpeedTelemetry();
+#endif
   }
 
   applyAuxOutputs();
   updateStatusLed();
+}
+
+// A WebSocket send that takes long blocks the whole loop (the board then brakes).
+// Measure it and back off automatically.
+static void noteWsTiming(uint32_t startUs) {
+  uint32_t ms = (micros() - startUs) / 1000UL;
+  uint32_t now = millis();
+  if (ms >= 25) {
+    telemSlow++;
+    if (ms > telemSlowMaxMs) telemSlowMaxMs = ms;
+    lastSlowMs = now;
+    if (fastIntervalMs < 400) fastIntervalMs *= 2;
+    static uint32_t lastLogMs = 0;
+    if (now - lastLogMs > 5000) { lastLogMs = now; klog("WS send slow (%lu ms) - telemetry slowed down", (unsigned long)ms); }
+  } else if (fastIntervalMs > 60 && (now - lastSlowMs) > 4000) {
+    fastIntervalMs = (fastIntervalMs > 120) ? fastIntervalMs / 2 : 60;
+    lastSlowMs = now;
+  }
 }
 
 // Sends the web page in small chunks and keeps the control loop and both UARTs alive in between.
@@ -3165,12 +3324,6 @@ void setup() {
   pinMode(PIN_LED, OUTPUT);
   digitalWrite(PIN_LED, HIGH);
 
-  // Aux outputs in a safe (inactive) state right away, inversion is applied after loadConfig()
-  pinMode(PIN_AUX1, OUTPUT);
-  pinMode(PIN_AUX2, OUTPUT);
-  digitalWrite(PIN_AUX1, LOW);
-  digitalWrite(PIN_AUX2, LOW);
-
   WiFi.persistent(false);              // do not write WiFi data to flash on every boot
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
 
@@ -3180,8 +3333,9 @@ void setup() {
   }
   loadConfig();
   state.detectedCrcMode = (cfg.protoMode == PROTO_ROBO) ? 5 : 1;
-  digitalWrite(PIN_AUX1, ext.aux1Inv ? HIGH : LOW);
-  digitalWrite(PIN_AUX2, ext.aux2Inv ? HIGH : LOW);
+
+  const rst_info *ri = ESP.getResetInfoPtr();
+  appendCrashLog(ri);
 
   // Hardware UART0 RX on D7 (GPIO13) with 512 B FIFO against CRSF drops
   Serial.setRxBufferSize(512);
@@ -3208,16 +3362,18 @@ void setup() {
 
   server.on("/", servePage);
   server.on("/favicon.ico", []() { server.send(204); });   // answer the browser request quietly
+#if ENABLE_OTA
   httpUpdater.setup(&server, "/update", "admin", cfg.apPass);   // OTA update via browser
+#endif
   server.begin();
 
   webSocket.begin();
   webSocket.onEvent(onWsEvent);
 
   klog("Boot OK  Reset: %s", ESP.getResetReason().c_str());
-  const rst_info *ri = ESP.getResetInfoPtr();
   if (ri && ri->reason >= 1 && ri->reason <= 3) {
-    klog("CRASH: exccause=%u epc1=0x%08X vaddr=0x%08X", (unsigned)ri->exccause, (unsigned)ri->epc1, (unsigned)ri->excvaddr);
+    klog("CRASH: %s exc=%u epc1=0x%08X vaddr=0x%08X", resetReasonName(ri->reason),
+         (unsigned)ri->exccause, (unsigned)ri->epc1, (unsigned)ri->excvaddr);
   }
   klog("Heap %u  Odometer %.1f km", ESP.getFreeHeap(), ext.totalKm);
 }
@@ -3247,18 +3403,24 @@ void loop() {
 
   runControlTasks();
 
-  // 33 Hz fast telemetry for smooth bars
-  if (now - lastFastTelMs >= 30) {
+  // Fast telemetry for smooth bars (rate adapts automatically if the phone link is slow)
+  if (now - lastFastTelMs >= fastIntervalMs) {
     lastFastTelMs = now;
+    uint32_t t0 = micros();
     broadcastFastTelemetry();
+    noteWsTiming(t0);
   }
 
-  // 5 Hz debug / channel data, only while the matching tab is open
-  if (now - lastDbgTelMs >= 200) {
+  // Debug / channel data, only while the matching tab is open
+  if (now - lastDbgTelMs >= 300) {
     lastDbgTelMs = now;
+    uint32_t t0 = micros();
     broadcastDebugTelemetry();
+    noteWsTiming(t0);
   }
 
+  uint32_t t1 = micros();
   flushOutput(false);
+  noteWsTiming(t1);
   handleConfigSave(now);
 }
