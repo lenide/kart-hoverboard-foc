@@ -358,8 +358,8 @@ enum ErrorCode : uint8_t {
 };
 
 static const char *const ERR_SHORT[9] = {
-  "OK", "Board-Timeout", "Board-Checksum", "Web-Timeout", "RC-Failsafe",
-  "Arm-Interlock", "Akku niedrig", "Board-Temp", "Loopback"
+  "OK", "Board timeout", "Board checksum", "Phone timeout", "RC failsafe",
+  "Arm interlock", "Battery low", "Board temp", "Loopback"
 };
 
 struct RuntimeState {
@@ -468,12 +468,26 @@ void initStmSerial(uint32_t baud) {
 // ============================================================================
 // EVENT-LOG & TERMINAL-AUSGABE (WebSocket)
 // ============================================================================
-static char    logBuf[LOG_LINES][LOG_LEN];
-static uint8_t logHead  = 0;
-static uint8_t logCount = 0;
-static int8_t  termClient = -1;
+static char     logBuf[LOG_LINES][LOG_LEN];
+static uint8_t  logCount   = 0;
+static uint32_t logSeq     = 0;     // number of log lines written so far
+static uint32_t logSentSeq = 0;     // lines already broadcast to clients
+static int8_t   termClient = -1;
 
-// Escaped " und \ fuer JSON-Strings
+// Terminal replies are queued and sent one per tick (never in a burst inside the WS callback)
+#define TERMQ_N 16
+static char     termQ[TERMQ_N][TERM_LEN];
+static int8_t   termQClient[TERMQ_N];
+static uint8_t  termQHead = 0, termQTail = 0;
+
+// Log backlog for a newly connected client (also sent line by line)
+static int8_t   backlogClient = -1;
+static uint32_t backlogSeq = 0, backlogEnd = 0;
+
+// Main-loop stall statistics (see runControlTasks)
+static uint32_t stallCount = 0, maxStallMs = 0;
+
+// Escape " and \ for JSON strings
 static void jsonEscape(const char *src, char *dst, size_t dstLen) {
   size_t o = 0;
   for (; *src && (o + 3) < dstLen; src++) {
@@ -484,11 +498,11 @@ static void jsonEscape(const char *src, char *dst, size_t dstLen) {
   dst[o] = '\0';
 }
 
-// client < 0 = an alle
+// client < 0 = broadcast. Buffers are static: the ESP8266 only has ~4 KB of stack.
 static void wsSendLine(int8_t client, const char *type, const char *line) {
-  char esc[TERM_LEN * 2 + 4];
+  static char esc[TERM_LEN * 2 + 4];
+  static char buf[TERM_LEN * 2 + 40];
   jsonEscape(line, esc, sizeof(esc));
-  char buf[TERM_LEN * 2 + 40];
   snprintf(buf, sizeof(buf), "{\"type\":\"%s\",\"t\":\"%s\"}", type, esc);
   if (client < 0) {
     if (webSocket.connectedClients() > 0 && ESP.getFreeHeap() > 10000) webSocket.broadcastTXT(buf);
@@ -497,32 +511,67 @@ static void wsSendLine(int8_t client, const char *type, const char *line) {
   }
 }
 
+// klog only writes into the ring buffer - sending happens later in flushOutput()
 static void klog(const char *fmt, ...) {
   char tmp[LOG_LEN - 10];
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(tmp, sizeof(tmp), fmt, ap);
   va_end(ap);
-  snprintf(logBuf[logHead], LOG_LEN, "[%lu] %s", (unsigned long)(millis() / 1000UL), tmp);
-  wsSendLine(-1, "log", logBuf[logHead]);
-  logHead = (logHead + 1) % LOG_LINES;
+  snprintf(logBuf[logSeq % LOG_LINES], LOG_LEN, "[%lu] %s", (unsigned long)(millis() / 1000UL), tmp);
+  logSeq++;
   if (logCount < LOG_LINES) logCount++;
 }
 
 static void tprintf(const char *fmt, ...) {
   if (termClient < 0) return;
-  char line[TERM_LEN];
+  uint8_t next = (uint8_t)((termQHead + 1) % TERMQ_N);
+  if (next == termQTail) return;            // queue full -> drop line
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(line, sizeof(line), fmt, ap);
+  vsnprintf(termQ[termQHead], TERM_LEN, fmt, ap);
   va_end(ap);
-  wsSendLine(termClient, "term", line);
+  termQClient[termQHead] = termClient;
+  termQHead = next;
 }
 
 static void sendLogBacklog(uint8_t num) {
-  uint8_t start = (logHead + LOG_LINES - logCount) % LOG_LINES;
-  for (uint8_t i = 0; i < logCount; i++) {
-    wsSendLine((int8_t)num, "log", logBuf[(start + i) % LOG_LINES]);
+  backlogClient = (int8_t)num;
+  backlogEnd    = logSentSeq;               // everything newer is broadcast live anyway
+  backlogSeq    = logSeq - logCount;
+}
+
+// Sends at most one queued line per call (every >= 12 ms). force = drain everything (before reboot).
+static void flushOutput(bool force) {
+  static uint32_t lastMs = 0;
+  uint32_t now = millis();
+  if (webSocket.connectedClients() == 0) {
+    termQTail = termQHead;
+    backlogClient = -1;
+    logSentSeq = logSeq;
+    return;
+  }
+  if (!force) {
+    if ((now - lastMs) < 12) return;
+    if (ESP.getFreeHeap() < 9000) return;
+  }
+  lastMs = now;
+  uint8_t budget = force ? 60 : 1;
+  while (budget--) {
+    if (termQTail != termQHead) {
+      wsSendLine(termQClient[termQTail], "term", termQ[termQTail]);
+      termQTail = (uint8_t)((termQTail + 1) % TERMQ_N);
+    } else if (backlogClient >= 0 && backlogSeq < backlogEnd) {
+      if (backlogSeq + LOG_LINES >= logSeq) wsSendLine(backlogClient, "log", logBuf[backlogSeq % LOG_LINES]);
+      backlogSeq++;
+      if (backlogSeq >= backlogEnd) backlogClient = -1;
+    } else if (logSentSeq < logSeq) {
+      if (logSeq - logSentSeq > LOG_LINES) logSentSeq = logSeq - LOG_LINES;
+      wsSendLine(-1, "log", logBuf[logSentSeq % LOG_LINES]);
+      logSentSeq++;
+    } else {
+      break;
+    }
   }
 }
 
@@ -730,7 +779,7 @@ static bool verifyStmChecksum(uint8_t len, uint16_t rxCrc) {
     if (c == rxCrc) {
       state.detectedCrcMode = m;
       state.lastCalcCrc     = c;
-      klog("CRC erkannt: %s", CRC_MODE_NAMES[m]);
+      klog("CRC detected: %s", CRC_MODE_NAMES[m]);
       return true;
     }
   }
@@ -760,7 +809,7 @@ static void handleStmFrame(uint8_t len) {
     return;
   }
 
-  if (state.stmRxFrames == 0) klog("Board verbunden (%.1f V)", d.volt);
+  if (state.stmRxFrames == 0) klog("Board connected (%.1f V)", d.volt);
   state.lastStmRxMs = rxNow;
   state.stmRxFrames++;
 
@@ -841,7 +890,7 @@ void pollStmUart() {
 }
 
 void runUartLoopbackTest() {
-  if (isArmed()) { klog("Schleifentest abgelehnt: Fahrzeug ist freigegeben"); return; }
+  if (isArmed()) { klog("Loopback test rejected: vehicle is armed"); return; }
 
   stmSerial.end();
   pinMode(PIN_STM_TX, OUTPUT);
@@ -858,7 +907,7 @@ void runUartLoopbackTest() {
 
   initStmSerial(cfg.stmBaud);
   state.loopbackResult = ok ? 1 : 0;
-  klog("Loopback-Test: %s", ok ? "OK" : "FEHLER");
+  klog("Loopback test: %s", ok ? "OK" : "FAILED");
 }
 
 // ============================================================================
@@ -926,15 +975,15 @@ void updateControlAndFailsafe(float dtSec) {
   state.rcConnected = chanAlive && linkQualityOk && !thrFailsafeLow;
 
   if (state.rcConnected != state.prevRcConnected) {
-    if (state.rcConnected) klog("RC-Link OK (LQ %u%%)", linkStats.lq);
-    else                   klog("RC-Link verloren");
+    if (state.rcConnected) klog("RC link OK (LQ %u%%)", linkStats.lq);
+    else                   klog("RC link lost");
   }
 
   // Bei JEDEM (Re-)Connect muss der ARM-Schalter erst wieder LOW gesehen werden
   if (state.rcConnected && !state.prevRcConnected) {
     state.armSwitchWasLow = false;
     if (cfg.autoSwitchRc) {
-      if (cfg.ctrlSource != SRC_RC) klog("Auto-Wechsel auf RC");
+      if (cfg.ctrlSource != SRC_RC) klog("Auto-switch to RC");
       cfg.ctrlSource    = SRC_RC;
       state.webArmed    = false;
       state.webTimedOut = false;
@@ -953,14 +1002,14 @@ void updateControlAndFailsafe(float dtSec) {
   }
   if (cfg.activeProfile != prevProf) {
     prevProf = cfg.activeProfile;
-    klog("Profil P%u: %s", cfg.activeProfile + 1, activeProf().name);
+    klog("Profile P%u: %s", cfg.activeProfile + 1, activeProf().name);
   }
 
   // ---------------- NOT-AUS (Kill) - wirkt auch im Web-Modus ----------------
   bool killHigh = chHigh(ext.chKill);
   if (killHigh != prevKill) {
     prevKill = killHigh;
-    klog(killHigh ? "NOT-AUS aktiv" : "NOT-AUS frei");
+    klog(killHigh ? "Kill active" : "Kill released");
   }
   state.killActive = killHigh;
   if (killHigh) {
@@ -999,7 +1048,7 @@ void updateControlAndFailsafe(float dtSec) {
     state.armSwitchWasLow = false;
     state.webArmed        = false;
     state.webLock         = true;
-    klog("Auto-Disarm nach %u min Leerlauf", ext.idleDisarmMin);
+    klog("Auto-disarm after %u min idle", ext.idleDisarmMin);
   }
 
   // ---------------- Speed-Limit (Poti) & Akku-Schonmodus ----------------
@@ -1017,7 +1066,7 @@ void updateControlAndFailsafe(float dtSec) {
     if (state.voltageV < warnV)              state.limpActive = true;
     else if (state.voltageV > warnV + 0.5f)  state.limpActive = false;
     if (prevLimp != state.limpActive) {
-      klog(state.limpActive ? "Akku-Schonmodus AN (%.1f V)" : "Akku-Schonmodus AUS (%.1f V)", state.voltageV);
+      klog(state.limpActive ? "Battery limp mode ON (%.1f V)" : "Battery limp mode OFF (%.1f V)", state.voltageV);
     }
   }
 
@@ -1047,7 +1096,7 @@ void updateControlAndFailsafe(float dtSec) {
       state.webTimedOut = true;
       state.webThrRaw   = 0;
       state.webSteerRaw = 0;
-      klog("Handy-Verbindung abgerissen");
+      klog("Phone link dropped");
     }
     if (state.webArmed) {
       normThr = constrain(state.webThrRaw / 1000.0f, -1.0f, 1.0f);
@@ -1088,9 +1137,9 @@ void updateControlAndFailsafe(float dtSec) {
   if (armedNow != prevArmed) {
     prevArmed = armedNow;
     if (armedNow) {
-      klog("FREIGEGEBEN (%s, P%u)", cfg.ctrlSource == SRC_RC ? "RC" : "WEB", cfg.activeProfile + 1);
+      klog("ARMED (%s, P%u)", cfg.ctrlSource == SRC_RC ? "RC" : "WEB", cfg.activeProfile + 1);
     } else {
-      klog("GESPERRT");
+      klog("LOCKED");
       if (state.odoPendingKm >= 0.1f) {
         ext.totalKm += state.odoPendingKm;
         state.odoPendingKm = 0.0f;
@@ -1126,7 +1175,7 @@ void updateControlAndFailsafe(float dtSec) {
   }
   if (err != prevErr) {
     prevErr = err;
-    if (err == ERR_NONE) klog("Fehler behoben");
+    if (err == ERR_NONE) klog("Error cleared");
     else                 klog("E0%u %s", err, ERR_SHORT[err]);
   }
   state.activeErr = err;
@@ -1183,7 +1232,7 @@ static void writeConfig() {
   bool wrote = false;
   if (h1 != lastSavedHash && writeBlob("/cfg.bin", &cfg, sizeof(cfg))) { lastSavedHash = h1; wrote = true; }
   if (h2 != lastExtHash   && writeBlob("/ext.bin", &ext, sizeof(ext))) { lastExtHash   = h2; wrote = true; }
-  if (wrote) klog("Konfiguration gespeichert");
+  if (wrote) klog("Configuration saved");
 }
 
 static void handleConfigSave(uint32_t now) {
@@ -1301,7 +1350,7 @@ static void setControlSource(uint8_t s) {
   state.rcArmed         = false;
   state.armSwitchWasLow = false;
   markConfigDirty();
-  klog("Steuerquelle: %s", s == SRC_RC ? "RC" : "WEB");
+  klog("Control source: %s", s == SRC_RC ? "RC" : "WEB");
 }
 
 static void applyProtocol(int pm) {
@@ -1310,7 +1359,7 @@ static void applyProtocol(int pm) {
   state.detectedCrcMode = (pm == PROTO_ROBO) ? 5 : 1;
   resetUartStats();
   markConfigDirty();
-  klog("Protokoll: %s", pm == PROTO_ROBO ? "RoboDurden" : "EFeru");
+  klog("Protocol: %s", pm == PROTO_ROBO ? "RoboDurden" : "EFeru");
 }
 
 static void applyBaud(uint32_t b) {
@@ -1320,7 +1369,7 @@ static void applyBaud(uint32_t b) {
   initStmSerial(cfg.stmBaud);
   resetUartStats();
   markConfigDirty();
-  klog("Board-Baudrate: %lu", (unsigned long)b);
+  klog("Board baud rate: %lu", (unsigned long)b);
 }
 
 static void doReboot() {
@@ -1363,8 +1412,8 @@ static void paramAccess(void *ptr, uint8_t t, long mn, long mx, const char *key,
   if (val && *val) {
     long v = (sc > 1.0f) ? lroundf((float)atof(val) * 100.0f) : atol(val);
     if (v < mn || v > mx) {
-      if (sc > 1.0f) tprintf("Fehler: %s nur %.2f..%.2f", key, mn / sc, mx / sc);
-      else           tprintf("Fehler: %s nur %ld..%ld", key, mn, mx);
+      if (sc > 1.0f) tprintf("Error: %s only %.2f..%.2f", key, mn / sc, mx / sc);
+      else           tprintf("Error: %s only %ld..%ld", key, mn, mx);
       return;
     }
     switch (t) {
@@ -1435,15 +1484,15 @@ static void toLowerStr(char *s) {
 }
 
 static void termHelp() {
-  tprintf("Befehle:");
+  tprintf("Commands:");
   tprintf("  status | ch | wifi | uart | dump | clear");
   tprintf("  profile <1-3> | src rc|web | disarm | trip reset");
   tprintf("  aux1 on|off | aux2 on|off");
-  tprintf("  get [key] | set <key> <wert> | save");
+  tprintf("  get [key] | set <key> <value> | save");
   tprintf("  factory confirm | reboot");
   tprintf("Keys: wheel vcal dead steerred trim tx crc baud proto");
   tprintf("  limitmin batwarn batcut batlimp idle aux1auto aux1inv aux2inv");
-  tprintf("  ssid pass apssid appass (Neustart noetig)");
+  tprintf("  ssid pass apssid appass (reboot needed)");
   tprintf("  p1..p3 .spd .str .spd0 .str0 .expo .sexpo .ramp .rampd .rev");
 }
 
@@ -1482,19 +1531,19 @@ static bool termGet(const char *key) {
 static void termSet(const char *key, const char *val) {
   if (!strcmp(key, "baud"))  { applyBaud((uint32_t)atol(val)); tprintf("baud = %lu", (unsigned long)cfg.stmBaud); return; }
   if (!strcmp(key, "proto")) { applyProtocol(atoi(val)); tprintf("proto = %u", cfg.protoMode); return; }
-  if (!strcmp(key, "ssid"))  { strlcpy(cfg.staSsid, val, sizeof(cfg.staSsid)); markConfigDirty(); tprintf("ssid gesetzt - Neustart noetig"); return; }
-  if (!strcmp(key, "pass"))  { strlcpy(cfg.staPass, val, sizeof(cfg.staPass)); markConfigDirty(); tprintf("pass gesetzt - Neustart noetig"); return; }
+  if (!strcmp(key, "ssid"))  { strlcpy(cfg.staSsid, val, sizeof(cfg.staSsid)); markConfigDirty(); tprintf("ssid set - reboot needed"); return; }
+  if (!strcmp(key, "pass"))  { strlcpy(cfg.staPass, val, sizeof(cfg.staPass)); markConfigDirty(); tprintf("pass set - reboot needed"); return; }
   if (!strcmp(key, "apssid")) {
-    if (strlen(val) < 1) { tprintf("Fehler: leer"); return; }
-    strlcpy(cfg.apSsid, val, sizeof(cfg.apSsid)); markConfigDirty(); tprintf("apssid gesetzt - Neustart noetig"); return;
+    if (strlen(val) < 1) { tprintf("Error: empty"); return; }
+    strlcpy(cfg.apSsid, val, sizeof(cfg.apSsid)); markConfigDirty(); tprintf("apssid set - reboot needed"); return;
   }
   if (!strcmp(key, "appass")) {
-    if (strlen(val) < 8) { tprintf("Fehler: mind. 8 Zeichen"); return; }
-    strlcpy(cfg.apPass, val, sizeof(cfg.apPass)); markConfigDirty(); tprintf("appass gesetzt - Neustart noetig"); return;
+    if (strlen(val) < 8) { tprintf("Error: min. 8 characters"); return; }
+    strlcpy(cfg.apPass, val, sizeof(cfg.apPass)); markConfigDirty(); tprintf("appass set - reboot needed"); return;
   }
   if (handleProfileKey(key, val)) return;
   if (handleParam(key, val)) return;
-  tprintf("Unbekannter Key: %s (help)", key);
+  tprintf("Unknown key: %s (help)", key);
 }
 
 static void execCommand(uint8_t num, const char *line) {
@@ -1520,16 +1569,25 @@ static void execCommand(uint8_t num, const char *line) {
   if (!strcmp(cmd, "help") || !strcmp(cmd, "?")) {
     termHelp();
   } else if (!strcmp(cmd, "status")) {
-    tprintf("ARM:%s  SRC:%s  P%u  ERR:E0%u (%s)", isArmed() ? "JA" : "nein",
+    tprintf("ARM:%s  SRC:%s  P%u  ERR:E0%u (%s)", isArmed() ? "YES" : "no",
             cfg.ctrlSource == SRC_RC ? "RC" : "WEB", cfg.activeProfile + 1, state.activeErr, ERR_SHORT[state.activeErr]);
-    tprintf("Akku %.2fV  Strom %.2fA  %.0fW  Speed %.1f km/h", state.voltageV, state.ampTotal, state.powerW, state.speedKmh);
-    tprintf("Trip %.2f km  Total %.1f km  Limit %u%%  Schonmodus %s", state.tripKm,
-            ext.totalKm + state.odoPendingKm, state.limitPct, state.limpActive ? "AN" : "aus");
+    tprintf("Battery %.2fV  Current %.2fA  %.0fW  Speed %.1f km/h", state.voltageV, state.ampTotal, state.powerW, state.speedKmh);
+    tprintf("Trip %.2f km  Total %.1f km  Limit %u%%  Limp %s", state.tripKm,
+            ext.totalKm + state.odoPendingKm, state.limitPct, state.limpActive ? "ON" : "off");
     tprintf("RC: %s LQ %u%% RSSI -%u  Board: %lu OK / %lu CRC",
             state.rcConnected ? "OK" : "LOST", linkStats.lq, linkStats.rssi1,
             (unsigned long)state.stmRxFrames, (unsigned long)state.stmChecksumErrs);
-    tprintf("Heap %u  Uptime %lus  Reset: %s", ESP.getFreeHeap(), (unsigned long)(millis() / 1000UL),
-            ESP.getResetReason().c_str());
+    tprintf("Heap %u (max block %u)  Uptime %lus", ESP.getFreeHeap(), ESP.getMaxFreeBlockSize(),
+            (unsigned long)(millis() / 1000UL));
+    tprintf("Reset: %s  Loop stalls: %lu (max %lu ms)", ESP.getResetReason().c_str(),
+            (unsigned long)stallCount, (unsigned long)maxStallMs);
+    {
+      const rst_info *ri = ESP.getResetInfoPtr();
+      if (ri && ri->reason >= 1 && ri->reason <= 3) {
+        tprintf("Crash info: exccause=%u epc1=0x%08X vaddr=0x%08X", (unsigned)ri->exccause,
+                (unsigned)ri->epc1, (unsigned)ri->excvaddr);
+      }
+    }
   } else if (!strcmp(cmd, "ch")) {
     tprintf("CH1-8 : %u %u %u %u %u %u %u %u", rcChannels[0], rcChannels[1], rcChannels[2], rcChannels[3],
             rcChannels[4], rcChannels[5], rcChannels[6], rcChannels[7]);
@@ -1542,307 +1600,212 @@ static void execCommand(uint8_t num, const char *line) {
       IPAddress st = WiFi.localIP();
       tprintf("STA: %s  IP %u.%u.%u.%u", cfg.staSsid, st[0], st[1], st[2], st[3]);
     } else {
-      tprintf("STA: nicht verbunden (%s)", strlen(cfg.staSsid) ? cfg.staSsid : "keine SSID");
+      tprintf("STA: not connected (%s)", strlen(cfg.staSsid) ? cfg.staSsid : "no SSID");
     }
   } else if (!strcmp(cmd, "uart")) {
-    tprintf("Proto %u  Baud %lu  CRC %u (erkannt %u)", cfg.protoMode, (unsigned long)cfg.stmBaud, cfg.crcMode, state.detectedCrcMode);
-    tprintf("Frames %lu  CRC-Fehler %lu  Short %lu  Header %lu  %lu B/s",
+    tprintf("Proto %u  Baud %lu  CRC %u (detected %u)", cfg.protoMode, (unsigned long)cfg.stmBaud, cfg.crcMode, state.detectedCrcMode);
+    tprintf("Frames %lu  CRC errors %lu  Short %lu  Header %lu  %lu B/s",
             (unsigned long)state.stmRxFrames, (unsigned long)state.stmChecksumErrs, (unsigned long)state.stmShortFrames,
             (unsigned long)state.stmHeaderHits, (unsigned long)state.stmBytesPerSec);
-    tprintf("CRSF: Chan %lu  Stats %lu  CRC-Fehler %lu", (unsigned long)linkStats.chanFrames,
+    tprintf("CRSF: Chan %lu  Stats %lu  CRC errors %lu", (unsigned long)linkStats.chanFrames,
             (unsigned long)linkStats.statsFrames, (unsigned long)linkStats.crcErrors);
   } else if (!strcmp(cmd, "dump")) {
     termDump();
   } else if (!strcmp(cmd, "get")) {
     if (!*a1) termDump();
-    else if (!termGet(a1)) tprintf("Unbekannter Key: %s", a1);
+    else if (!termGet(a1)) tprintf("Unknown key: %s", a1);
   } else if (!strcmp(cmd, "set")) {
-    if (!*a1 || !*a2) tprintf("Nutzung: set <key> <wert>");
+    if (!*a1 || !*a2) tprintf("Usage: set <key> <value>");
     else termSet(a1, a2);
   } else if (!strcmp(cmd, "profile")) {
     int pn = atoi(a1);
-    if (pn < 1 || pn > 3) tprintf("Nutzung: profile <1-3>");
-    else { cfg.activeProfile = (uint8_t)(pn - 1); markConfigDirty(); tprintf("Profil P%d aktiv", pn); }
+    if (pn < 1 || pn > 3) tprintf("Usage: profile <1-3>");
+    else { cfg.activeProfile = (uint8_t)(pn - 1); markConfigDirty(); tprintf("Profile P%d active", pn); }
   } else if (!strcmp(cmd, "src")) {
-    if (!strcmp(a1, "rc"))       { setControlSource(SRC_RC);  tprintf("Quelle: RC"); }
-    else if (!strcmp(a1, "web")) { setControlSource(SRC_WEB); tprintf("Quelle: WEB"); }
-    else tprintf("Nutzung: src rc|web");
+    if (!strcmp(a1, "rc"))       { setControlSource(SRC_RC);  tprintf("Source: RC"); }
+    else if (!strcmp(a1, "web")) { setControlSource(SRC_WEB); tprintf("Source: WEB"); }
+    else tprintf("Usage: src rc|web");
   } else if (!strcmp(cmd, "disarm")) {
     state.rcArmed = false; state.armSwitchWasLow = false;
     state.webArmed = false; state.webLock = true;
-    tprintf("DISARMED (ARM-Schalter muss erst wieder unten gewesen sein)");
+    tprintf("DISARMED (ARM switch must be seen LOW again first)");
   } else if (!strcmp(cmd, "trip")) {
     state.tripKm = 0.0f; state.peakSpeedKmh = 0.0f; state.minVoltageV = 99.9f; state.peakAmp = 0.0f;
-    tprintf("Trip, Peak-Werte und Min-Spannung zurueckgesetzt");
+    tprintf("Trip, peak values and min voltage reset");
   } else if (!strcmp(cmd, "aux1") || !strcmp(cmd, "aux2")) {
     bool on = !strcmp(a1, "on");
-    if (!on && strcmp(a1, "off")) { tprintf("Nutzung: %s on|off", cmd); }
+    if (!on && strcmp(a1, "off")) { tprintf("Usage: %s on|off", cmd); }
     else {
       if (cmd[3] == '1') state.webAux1 = on; else state.webAux2Latch = on;
-      tprintf("%s %s", cmd, on ? "an" : "aus");
+      tprintf("%s %s", cmd, on ? "on" : "off");
     }
   } else if (!strcmp(cmd, "save")) {
-    if (isArmed()) tprintf("Fehler: ARMED - Speichern erst nach Disarm");
-    else { writeConfig(); cfgDirty = false; tprintf("gespeichert"); }
+    if (isArmed()) tprintf("Error: ARMED - save only after disarm");
+    else { writeConfig(); cfgDirty = false; tprintf("saved"); }
   } else if (!strcmp(cmd, "factory")) {
-    if (strcmp(a1, "confirm")) tprintf("ACHTUNG: loescht alle Einstellungen. Bestaetigen: factory confirm");
-    else if (isArmed()) tprintf("Fehler: ARMED");
-    else { LittleFS.remove("/cfg.bin"); LittleFS.remove("/ext.bin"); tprintf("Werkseinstellungen - Neustart..."); delay(200); ESP.restart(); }
+    if (strcmp(a1, "confirm")) tprintf("WARNING: erases all settings. Confirm with: factory confirm");
+    else if (isArmed()) tprintf("Error: ARMED");
+    else { LittleFS.remove("/cfg.bin"); LittleFS.remove("/ext.bin"); tprintf("Factory reset - rebooting..."); flushOutput(true); delay(200); ESP.restart(); }
   } else if (!strcmp(cmd, "reboot")) {
-    if (isArmed()) tprintf("Fehler: ARMED");
-    else { tprintf("Neustart..."); doReboot(); }
+    if (isArmed()) tprintf("Error: ARMED");
+    else { tprintf("Rebooting..."); flushOutput(true); doReboot(); }
   } else if (!strcmp(cmd, "clear")) {
     // wird im Browser lokal ausgefuehrt
   } else {
-    tprintf("Unbekannt: %s  (help)", cmd);
+    tprintf("Unknown command: %s  (help)", cmd);
   }
   termClient = -1;
 }
 
 // ============================================================================
-// LIQUID-GLASS WEB-INTERFACE (60 FPS GPU-INTERPOLATION)
+// WEB INTERFACE (60 FPS GPU INTERPOLATION)
 // ============================================================================
 const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
-<html lang="de">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<meta name="theme-color" content="#07090d">
+<meta name="theme-color" content="#0d0f12">
 <title>KART // TELEMETRY &amp; CONTROL</title>
 <style>
   :root {
-    --bg: #07090d;
-    --text: #e9edf5;
-    --muted: #8e98ab;
-    --accent: #ffb02e;
-    --ok: #34d399;
-    --err: #fb5a5a;
-    --info: #5cc8ff;
-    --edge: rgba(255,255,255,0.17);
+    --bg: #0d0f12;
+    --surface: #15181e;
+    --surface2: #1b2028;
+    --border: #2a303c;
+    --text: #e6e9ef;
+    --muted: #8a93a3;
+    --accent: #f59e0b;
+    --ok: #22c55e;
+    --err: #ef4444;
+    --info: #38bdf8;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-
-    /* Kratzer: kurze, duenne Linien - bewusst sparsam */
-    --scr1: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 300 120' preserveAspectRatio='none'%3E%3Cg fill='none' stroke='rgba(255,255,255,.26)' stroke-width='.8'%3E%3Cpath vector-effect='non-scaling-stroke' d='M212 18 L289 6'/%3E%3Cpath vector-effect='non-scaling-stroke' stroke='rgba(255,255,255,.14)' d='M226 30 L276 22'/%3E%3Cpath vector-effect='non-scaling-stroke' d='M14 101 L81 83'/%3E%3Cpath vector-effect='non-scaling-stroke' stroke='rgba(255,255,255,.12)' d='M30 111 L92 96'/%3E%3C/g%3E%3C/svg%3E");
-    --scr2: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 300 120' preserveAspectRatio='none'%3E%3Cg fill='none' stroke='rgba(255,255,255,.24)' stroke-width='.8'%3E%3Cpath vector-effect='non-scaling-stroke' d='M40 14 L121 40'/%3E%3Cpath vector-effect='non-scaling-stroke' stroke='rgba(255,255,255,.13)' d='M58 10 L96 22'/%3E%3Cpath vector-effect='non-scaling-stroke' d='M231 96 L291 71'/%3E%3Cpath vector-effect='non-scaling-stroke' stroke='rgba(255,255,255,.11)' d='M247 108 L283 93'/%3E%3C/g%3E%3C/svg%3E");
-    --scr3: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 300 120' preserveAspectRatio='none'%3E%3Cg fill='none' stroke='rgba(255,255,255,.22)' stroke-width='.8'%3E%3Cpath vector-effect='non-scaling-stroke' d='M150 6 L236 31'/%3E%3Cpath vector-effect='non-scaling-stroke' stroke='rgba(255,255,255,.12)' d='M170 4 L207 15'/%3E%3Cpath vector-effect='non-scaling-stroke' d='M6 72 L63 96'/%3E%3C/g%3E%3C/svg%3E");
-
-    /* Haarrisse */
-    --crackA: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 78'%3E%3Cg fill='none' stroke-linejoin='round'%3E%3Cpath d='M0 0 L19 13 L15 27 L33 39 L29 54 L46 78' stroke='rgba(0,0,0,.5)' stroke-width='1.6'/%3E%3Cpath d='M0 0 L19 13 L15 27 L33 39 L29 54 L46 78' stroke='rgba(255,255,255,.5)' stroke-width='.7'/%3E%3Cpath d='M19 13 L40 9 L58 15' stroke='rgba(255,255,255,.32)' stroke-width='.6'/%3E%3Cpath d='M33 39 L55 36 L68 47' stroke='rgba(255,255,255,.26)' stroke-width='.6'/%3E%3C/g%3E%3C/svg%3E");
-    --crackB: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 110 70'%3E%3Cg fill='none' stroke-linejoin='round'%3E%3Cpath d='M110 70 L89 58 L93 44 L73 34 L78 19 L59 0' stroke='rgba(0,0,0,.5)' stroke-width='1.6'/%3E%3Cpath d='M110 70 L89 58 L93 44 L73 34 L78 19 L59 0' stroke='rgba(255,255,255,.48)' stroke-width='.7'/%3E%3Cpath d='M93 44 L108 38' stroke='rgba(255,255,255,.3)' stroke-width='.6'/%3E%3Cpath d='M73 34 L52 38 L40 52' stroke='rgba(255,255,255,.24)' stroke-width='.6'/%3E%3C/g%3E%3C/svg%3E");
-    --chipEdge: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpath d='M2 0 L5 6 L13 8 L15 15 L23 18 L28 28' fill='none' stroke='rgba(255,255,255,.55)' stroke-width='.9'/%3E%3C/svg%3E");
   }
   * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
   html { background: var(--bg); }
   body {
-    color: var(--text);
-    font-family: var(--sans);
-    font-size: 13px;
-    line-height: 1.4;
-    -webkit-user-select: none;
-    user-select: none;
-    min-height: 100vh;
-  }
-  /* Farbwolken hinter dem Glas */
-  body::before {
-    content: "";
-    position: fixed; inset: 0; z-index: -1;
-    background:
-      radial-gradient(60vmax 40vmax at 8% -6%, rgba(255,176,46,0.22), transparent 62%),
-      radial-gradient(55vmax 45vmax at 98% 8%, rgba(92,200,255,0.17), transparent 62%),
-      radial-gradient(70vmax 50vmax at 38% 112%, rgba(150,110,255,0.13), transparent 62%),
-      #07090d;
+    background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13px; line-height: 1.4;
+    -webkit-user-select: none; user-select: none; min-height: 100vh;
   }
   input, select { -webkit-user-select: text; user-select: text; }
   .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 
-  /* ---------- Glas-Grundelemente ---------- */
-  header, .card, .kpi, .btn, nav, .badge, .chipx {
-    -webkit-backdrop-filter: blur(16px) saturate(150%);
-    backdrop-filter: blur(16px) saturate(150%);
-  }
   header {
     position: sticky; top: 0; z-index: 50;
     display: flex; justify-content: space-between; align-items: center; gap: 8px;
-    padding: 9px 12px;
-    background: linear-gradient(180deg, rgba(255,255,255,0.10), rgba(255,255,255,0.04));
-    border-bottom: 1px solid var(--edge);
-    box-shadow: inset 0 1px 0 rgba(255,255,255,0.2), 0 6px 20px rgba(0,0,0,0.35);
+    padding: 9px 12px; background: var(--surface); border-bottom: 1px solid var(--border);
   }
   .brand { font-weight: 700; letter-spacing: 0.1em; font-size: 12px; color: var(--muted); }
-  .brand span { color: var(--text); }
+  .brand span { color: var(--accent); }
   .badges { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
   .badge {
-    font-family: var(--mono); font-size: 11px; padding: 2px 8px; border-radius: 99px;
-    border: 1px solid rgba(255,255,255,0.14); background: rgba(255,255,255,0.05); color: var(--muted);
+    font-family: var(--mono); font-size: 11px; padding: 2px 8px; border-radius: 3px;
+    border: 1px solid var(--border); background: var(--surface2); color: var(--muted);
   }
-  .badge.ok   { border-color: rgba(52,211,153,0.6); color: var(--ok); }
-  .badge.warn { border-color: rgba(255,176,46,0.6); color: var(--accent); }
-  .badge.err  { border-color: rgba(251,90,90,0.7); color: var(--err); background: rgba(251,90,90,0.14); }
-  .fxbtn {
-    font: 700 10px var(--mono); letter-spacing: 0.08em; color: var(--muted);
-    background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.14);
-    border-radius: 99px; padding: 2px 8px; cursor: pointer;
-  }
-  .fxbtn.on { color: var(--info); border-color: rgba(92,200,255,0.5); }
+  .badge.ok   { border-color: var(--ok); color: var(--ok); }
+  .badge.warn { border-color: var(--accent); color: var(--accent); }
+  .badge.err  { border-color: var(--err); color: var(--err); background: rgba(239,68,68,0.12); }
 
-  nav {
-    display: grid; grid-template-columns: repeat(5, 1fr);
-    background: rgba(255,255,255,0.045);
-    border-bottom: 1px solid rgba(255,255,255,0.1);
-  }
+  nav { display: grid; grid-template-columns: repeat(5, 1fr); background: var(--surface); border-bottom: 1px solid var(--border); }
   nav button {
     background: transparent; border: none; border-bottom: 2px solid transparent;
     color: var(--muted); padding: 11px 2px; font-size: 10.5px; font-weight: 700;
     letter-spacing: 0.06em; cursor: pointer;
   }
-  nav button.active {
-    color: var(--text);
-    background: linear-gradient(180deg, rgba(255,255,255,0.10), rgba(255,255,255,0.02));
-    border-bottom-color: var(--accent);
-  }
+  nav button.active { color: var(--text); background: var(--surface2); border-bottom-color: var(--accent); }
 
   main { max-width: 720px; margin: 0 auto; padding: 12px 10px 40px; display: flex; flex-direction: column; gap: 12px; }
   .page { display: none; flex-direction: column; gap: 12px; }
   .page.active { display: flex; }
 
-  .card {
-    position: relative; overflow: hidden;
-    border-radius: 16px; padding: 12px 14px;
-    background: linear-gradient(135deg, rgba(255,255,255,0.11), rgba(255,255,255,0.035) 42%, rgba(255,255,255,0.065));
-    border: 1px solid var(--edge);
-    box-shadow: inset 0 1px 0 rgba(255,255,255,0.24), inset 0 -1px 0 rgba(0,0,0,0.4), 0 10px 28px rgba(0,0,0,0.38);
-  }
-  /* Glanz + Kratzer */
-  .card::before, .kpi::before {
-    content: ""; position: absolute; inset: 0; pointer-events: none; border-radius: inherit;
-    background-image: radial-gradient(130% 70% at 0% 0%, rgba(255,255,255,0.12), transparent 52%), var(--scr1);
-    background-size: 100% 100%, 100% 100%;
-  }
-  .page > .card:nth-child(3n+2)::before { background-image: radial-gradient(130% 70% at 100% 0%, rgba(255,255,255,0.10), transparent 52%), var(--scr2); }
-  .page > .card:nth-child(3n)::before   { background-image: radial-gradient(130% 70% at 0% 0%, rgba(255,255,255,0.10), transparent 52%), var(--scr3); }
-  .kpi::before { background-image: radial-gradient(120% 80% at 0% 0%, rgba(255,255,255,0.10), transparent 55%); }
-  .kpi:nth-child(5n+2)::before { background-image: radial-gradient(120% 80% at 0% 0%, rgba(255,255,255,0.10), transparent 55%), var(--scr3); }
-
-  /* Haarrisse */
-  .crack-a::after, .crack-b::after, .chip::after {
-    content: ""; position: absolute; pointer-events: none; background-repeat: no-repeat; background-size: 100% 100%;
-  }
-  .crack-a::after { left: 0; top: 0; width: 100px; height: 78px; background-image: var(--crackA); opacity: 0.85; }
-  .crack-b::after { right: 0; bottom: 0; width: 110px; height: 70px; background-image: var(--crackB); opacity: 0.8; }
-  /* Abgebrochene Ecke (unregelmaessige Bruchkante) */
-  .chip {
-    clip-path: polygon(0 0, calc(100% - 26px) 0, calc(100% - 23px) 6px, calc(100% - 15px) 8px, calc(100% - 13px) 15px, calc(100% - 5px) 18px, 100% 28px, 100% 100%, 0 100%);
-  }
-  .chip::after { right: 0; top: 0; width: 28px; height: 28px; background-image: var(--chipEdge); }
-
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 12px 14px; }
   .card-head {
-    position: relative;
     display: flex; justify-content: space-between; align-items: center; gap: 8px;
-    border-bottom: 1px solid rgba(255,255,255,0.1);
-    padding-bottom: 7px; margin-bottom: 10px;
+    border-bottom: 1px solid var(--border); padding-bottom: 7px; margin-bottom: 10px;
     font-size: 11px; font-weight: 700; letter-spacing: 0.07em; color: var(--muted); text-transform: uppercase;
   }
-  .card > * { position: relative; }
 
-  #errWindow { display: none; border-color: rgba(251,90,90,0.55); background: linear-gradient(135deg, rgba(251,90,90,0.16), rgba(251,90,90,0.05)); }
-  #errWindow .card-head { color: var(--err); border-bottom-color: rgba(251,90,90,0.3); }
+  #errWindow { display: none; border-color: var(--err); background: rgba(239,68,68,0.07); }
+  #errWindow .card-head { color: var(--err); border-bottom-color: rgba(239,68,68,0.3); }
   .err-grid { display: grid; grid-template-columns: 1fr; gap: 4px; }
-  .err-row { display: flex; justify-content: space-between; padding: 4px 8px; border-radius: 6px; font-family: var(--mono); font-size: 11px; background: rgba(0,0,0,0.25); color: var(--muted); }
-  .err-row.triggered { background: rgba(251,90,90,0.25); color: #fff; font-weight: 700; box-shadow: inset 3px 0 0 var(--err); }
+  .err-row { display: flex; justify-content: space-between; padding: 4px 8px; border-radius: 3px; font-family: var(--mono); font-size: 11px; background: var(--bg); color: var(--muted); }
+  .err-row.triggered { background: rgba(239,68,68,0.25); color: #fff; font-weight: 700; box-shadow: inset 3px 0 0 var(--err); }
 
   .seg-group { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
   .seg-btn, .btn {
-    background: linear-gradient(180deg, rgba(255,255,255,0.12), rgba(255,255,255,0.04));
-    border: 1px solid rgba(255,255,255,0.18);
-    box-shadow: inset 0 1px 0 rgba(255,255,255,0.25), 0 2px 8px rgba(0,0,0,0.3);
-    color: var(--text); border-radius: 11px; cursor: pointer;
-    font-weight: 700; letter-spacing: 0.05em;
-    transition: transform 0.08s ease, background 0.15s ease;
+    background: var(--surface2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 3px; cursor: pointer; font-weight: 700; letter-spacing: 0.05em;
   }
   .seg-btn { padding: 12px 8px; font-size: 12px; color: var(--muted); }
   .btn { padding: 8px 12px; font-size: 11px; }
-  .btn:active, .seg-btn:active { transform: scale(0.97); }
-  .seg-btn.active { color: #1a1204; background: linear-gradient(180deg, #ffc85a, #ff9d14); border-color: rgba(255,214,120,0.8); box-shadow: inset 0 1px 0 rgba(255,255,255,0.5), 0 0 18px rgba(255,176,46,0.35); }
-  .btn.primary { color: #1a1204; background: linear-gradient(180deg, #ffc85a, #ff9d14); border-color: rgba(255,214,120,0.8); box-shadow: inset 0 1px 0 rgba(255,255,255,0.5), 0 0 16px rgba(255,176,46,0.28); }
-  .btn.danger  { color: var(--err); border-color: rgba(251,90,90,0.55); }
-  .btn.armed   { color: #04140d; background: linear-gradient(180deg, #5ee8b0, #20b784); border-color: rgba(120,240,190,0.8); box-shadow: inset 0 1px 0 rgba(255,255,255,0.45), 0 0 16px rgba(52,211,153,0.35); }
-  .btn.lit     { color: #04141d; background: linear-gradient(180deg, #8fdcff, #3aaee8); border-color: rgba(150,225,255,0.8); box-shadow: inset 0 1px 0 rgba(255,255,255,0.45), 0 0 16px rgba(92,200,255,0.35); }
+  .btn:active, .seg-btn:active { background: var(--border); }
+  .seg-btn.active { color: #111; background: var(--accent); border-color: var(--accent); }
+  .btn.primary { color: #111; background: var(--accent); border-color: var(--accent); }
+  .btn.danger  { color: var(--err); border-color: var(--err); }
+  .btn.armed   { color: #04140d; background: var(--ok); border-color: var(--ok); }
+  .btn.lit     { color: #04141d; background: var(--info); border-color: var(--info); }
 
   .chips { display: flex; flex-wrap: wrap; gap: 6px; }
-  .chipx {
-    font-family: var(--mono); font-size: 11px; padding: 4px 9px; border-radius: 99px;
-    border: 1px solid rgba(251,90,90,0.5); color: var(--err); background: rgba(251,90,90,0.1);
-  }
-  .chipx.ok { border-color: rgba(52,211,153,0.55); color: var(--ok); background: rgba(52,211,153,0.1); }
+  .chipx { font-family: var(--mono); font-size: 11px; padding: 4px 9px; border-radius: 3px; border: 1px solid var(--err); color: var(--err); background: rgba(239,68,68,0.08); }
+  .chipx.ok { border-color: var(--ok); color: var(--ok); background: rgba(34,197,94,0.08); }
 
   .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
   @media (max-width: 480px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
-  .kpi {
-    position: relative; overflow: hidden; border-radius: 13px; padding: 9px 10px;
-    background: linear-gradient(145deg, rgba(255,255,255,0.09), rgba(255,255,255,0.03));
-    border: 1px solid rgba(255,255,255,0.14);
-    box-shadow: inset 0 1px 0 rgba(255,255,255,0.2), 0 6px 16px rgba(0,0,0,0.3);
-  }
-  .kpi > * { position: relative; }
+  .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 9px 10px; }
   .kpi-label { font-size: 10px; color: var(--muted); letter-spacing: 0.06em; }
   .kpi-val { font-family: var(--mono); font-size: 21px; font-weight: 700; margin-top: 2px; }
   .kpi-sub { font-family: var(--mono); font-size: 10px; color: var(--muted); }
 
   .bar-wrap { margin-top: 7px; }
   .bar-meta { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 11px; margin-bottom: 3px; }
-  .bar-track { height: 12px; border-radius: 99px; background: rgba(0,0,0,0.35); border: 1px solid rgba(255,255,255,0.12); position: relative; overflow: hidden; box-shadow: inset 0 2px 4px rgba(0,0,0,0.4); }
-  .bar-center { position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: rgba(255,255,255,0.4); z-index: 2; }
-  .bar-fill { position: absolute; left: 50%; top: 0; bottom: 0; width: 50%; background: linear-gradient(90deg, #5cc8ff, #9fe3ff); transform-origin: left center; transform: scaleX(0); will-change: transform; }
+  .bar-track { height: 12px; border-radius: 2px; background: var(--bg); border: 1px solid var(--border); position: relative; overflow: hidden; }
+  .bar-center { position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: var(--muted); z-index: 2; }
+  .bar-fill { position: absolute; left: 50%; top: 0; bottom: 0; width: 50%; background: var(--info); transform-origin: left center; transform: scaleX(0); will-change: transform; }
 
   .pad-area { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 8px; }
   .touch-box {
-    height: 165px; position: relative; touch-action: none; border-radius: 14px;
-    background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.14);
-    box-shadow: inset 0 2px 10px rgba(0,0,0,0.45);
+    height: 165px; position: relative; touch-action: none; border-radius: 4px;
+    background: var(--bg); border: 1px solid var(--border);
     display: flex; align-items: center; justify-content: center; color: var(--muted); font: 11px var(--mono);
   }
   .touch-box.disabled { opacity: 0.35; pointer-events: none; }
   .knob {
-    width: 30px; height: 30px; border-radius: 50%;
-    border: 2px solid rgba(255,214,120,0.9);
-    background: radial-gradient(circle at 30% 30%, rgba(255,255,255,0.55), rgba(255,176,46,0.25));
-    box-shadow: 0 0 16px rgba(255,176,46,0.4);
+    width: 30px; height: 30px; border-radius: 50%; border: 2px solid var(--accent); background: rgba(245,158,11,0.25);
     position: absolute; left: 50%; top: 50%; margin: -15px 0 0 -15px;
     transform: translate(0, 0); pointer-events: none; will-change: transform;
   }
   .aux-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
   .aux-row .btn { padding: 13px 8px; font-size: 12px; }
 
-  .row { display: flex; justify-content: space-between; align-items: center; padding: 7px 0; border-bottom: 1px solid rgba(255,255,255,0.08); gap: 10px; }
+  .row { display: flex; justify-content: space-between; align-items: center; padding: 7px 0; border-bottom: 1px solid var(--border); gap: 10px; }
   .row:last-child { border-bottom: none; }
   .hint { font-size: 10.5px; color: var(--muted); padding: 2px 0 6px; }
-  .hex-dump { background: rgba(0,0,0,0.35); border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; padding: 6px 8px; font: 11px var(--mono); color: var(--info); word-break: break-all; margin-top: 4px; }
+  .hex-dump { background: var(--bg); border: 1px solid var(--border); border-radius: 3px; padding: 6px 8px; font: 11px var(--mono); color: var(--info); word-break: break-all; margin-top: 4px; }
   select, input[type="number"], input[type="text"], input[type="password"] {
-    background: rgba(0,0,0,0.35); border: 1px solid rgba(255,255,255,0.16); border-radius: 8px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 3px;
     color: var(--text); padding: 5px 8px; font: 12px var(--mono);
   }
-  select option { background: #151a22; color: var(--text); }
+  select option { background: var(--surface); color: var(--text); }
   input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px; }
 
   .ch-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
-  .ch-item { background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; padding: 5px 7px; }
+  .ch-item { background: var(--bg); border: 1px solid var(--border); border-radius: 3px; padding: 5px 7px; }
   .ch-top { display: flex; justify-content: space-between; font: 11px var(--mono); margin-bottom: 3px; }
-  .ch-bar { height: 5px; border-radius: 99px; background: rgba(255,255,255,0.1); overflow: hidden; }
+  .ch-bar { height: 5px; border-radius: 2px; background: var(--border); overflow: hidden; }
   .ch-bar div { height: 100%; width: 100%; background: var(--ok); transform-origin: left center; transform: scaleX(0.5); will-change: transform; }
 
-  canvas.plot { width: 100%; height: 96px; display: block; border-radius: 10px; background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.1); }
+  canvas.plot { width: 100%; height: 96px; display: block; border-radius: 3px; background: var(--bg); border: 1px solid var(--border); }
   canvas.plot.tall { height: 130px; }
   .legend { display: flex; gap: 12px; font: 10px var(--mono); color: var(--muted); margin-top: 6px; }
-  .legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+  .legend i { display: inline-block; width: 10px; height: 3px; margin-right: 4px; vertical-align: middle; }
 
-  /* Terminal */
   .term {
-    height: 52vh; min-height: 260px; overflow-y: auto; border-radius: 10px; padding: 8px 10px;
-    background: rgba(0,0,0,0.45); border: 1px solid rgba(255,255,255,0.12);
+    height: 52vh; min-height: 260px; overflow-y: auto; border-radius: 3px; padding: 8px 10px;
+    background: var(--bg); border: 1px solid var(--border);
     font: 11.5px/1.5 var(--mono); -webkit-user-select: text; user-select: text;
-    box-shadow: inset 0 2px 12px rgba(0,0,0,0.5);
   }
   .term div { white-space: pre-wrap; word-break: break-word; }
   .term .tl { color: var(--muted); }
@@ -1854,37 +1817,23 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   .term-in input { flex: 1; min-width: 0; font-size: 13px; padding: 8px 10px; }
   .tbtns { display: flex; gap: 4px; flex-wrap: wrap; }
   .tbtns .btn { padding: 5px 8px; font-size: 10px; }
-
-  /* Fallbacks / Low-FX */
-  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-    .card, .kpi { background: rgba(26,31,40,0.92); }
-    header, nav { background: rgba(20,24,31,0.96); }
-  }
-  body.lowfx header, body.lowfx .card, body.lowfx .kpi, body.lowfx .btn, body.lowfx nav, body.lowfx .badge, body.lowfx .chipx {
-    -webkit-backdrop-filter: none; backdrop-filter: none;
-  }
-  body.lowfx .card, body.lowfx .kpi { background: #171c25; }
-  body.lowfx header, body.lowfx nav { background: #141820; }
-  body.lowfx .card::before, body.lowfx .card::after, body.lowfx .kpi::before { display: none; }
-  body.lowfx .chip { clip-path: none; }
 </style>
 </head>
 <body>
 
 <header>
-  <div class="brand">KART<span>OS</span> // v4.0</div>
+  <div class="brand">KART<span>OS</span> // v4.1</div>
   <div class="badges">
     <span id="bWs" class="badge">WS: --</span>
     <span id="bRc" class="badge">ELRS: --</span>
     <span id="bStm" class="badge">BOARD: --</span>
-    <span id="bArm" class="badge">GESPERRT</span>
-    <button id="fxBtn" class="fxbtn on" onclick="toggleFx()">FX</button>
+    <span id="bArm" class="badge">LOCKED</span>
   </div>
 </header>
 
 <nav>
   <button class="active" onclick="showTab('drive', 0, this)">DRIVE</button>
-  <button onclick="showTab('rcmap', 1, this)">KANÄLE</button>
+  <button onclick="showTab('rcmap', 1, this)">CHANNELS</button>
   <button onclick="showTab('tuning', 2, this)">TUNING</button>
   <button onclick="showTab('debug', 3, this)">DEBUG</button>
   <button onclick="showTab('term', 4, this)">TERMINAL</button>
@@ -1893,7 +1842,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <main>
   <section id="errWindow" class="card">
     <div class="card-head">
-      <span>DIAGNOSE / FEHLERCODES (E00–E08)</span>
+      <span>DIAGNOSTICS / ERROR CODES (E00–E08)</span>
       <span id="errWinTag" class="mono">STANDBY</span>
     </div>
     <div class="err-grid" id="errList"></div>
@@ -1901,42 +1850,42 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 
   <!-- ===================== DRIVE ===================== -->
   <div id="page-drive" class="page active">
-    <div class="card chip">
+    <div class="card">
       <div class="card-head">
-        <span>STEUERQUELLE</span>
-        <span id="activeSrcLabel" class="mono" style="color:var(--accent)">MODUS: RC</span>
+        <span>CONTROL SOURCE</span>
+        <span id="activeSrcLabel" class="mono" style="color:var(--accent)">MODE: RC</span>
       </div>
       <div class="seg-group">
-        <button id="src0" class="seg-btn" onclick="setSource(0)">FERNBEDIENUNG (ER6)</button>
-        <button id="src1" class="seg-btn" onclick="setSource(1)">HANDY (WEB-UI)</button>
+        <button id="src0" class="seg-btn" onclick="setSource(0)">REMOTE (ER6)</button>
+        <button id="src1" class="seg-btn" onclick="setSource(1)">PHONE (WEB UI)</button>
       </div>
     </div>
 
     <div class="card">
-      <div class="card-head"><span>START-CHECK</span><span class="mono" id="preTxt">--</span></div>
+      <div class="card-head"><span>PRE-FLIGHT</span><span class="mono" id="preTxt">--</span></div>
       <div class="chips">
-        <span class="chipx" id="pc0">FUNK-LINK</span>
+        <span class="chipx" id="pc0">RADIO LINK</span>
         <span class="chipx" id="pc1">BOARD</span>
-        <span class="chipx" id="pc2">AKKU</span>
-        <span class="chipx" id="pc3">ARM-SCHALTER AUS</span>
-        <span class="chipx" id="pc4">GAS AUF NULL</span>
-        <span class="chipx" id="pc5">NOT-AUS FREI</span>
+        <span class="chipx" id="pc2">BATTERY</span>
+        <span class="chipx" id="pc3">ARM SWITCH OFF</span>
+        <span class="chipx" id="pc4">THROTTLE AT ZERO</span>
+        <span class="chipx" id="pc5">KILL RELEASED</span>
       </div>
     </div>
 
     <div class="kpi-grid">
       <div class="kpi">
-        <div class="kpi-label">TEMPO</div>
+        <div class="kpi-label">SPEED</div>
         <div class="kpi-val" id="kSpeed">0.0</div>
-        <div class="kpi-sub">KM/H (MAX <span id="kPeak">0.0</span>)</div>
+        <div class="kpi-sub">KM/H (PEAK <span id="kPeak">0.0</span>)</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">AKKU 10S</div>
+        <div class="kpi-label">BATTERY 10S</div>
         <div class="kpi-val" id="kVolt">0.0</div>
         <div class="kpi-sub"><span id="kPct">0</span>% (MIN <span id="kMinV">--</span>V)</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">STROM / TEMPERATUR</div>
+        <div class="kpi-label">CURRENT / TEMP</div>
         <div class="kpi-val" id="kTemp">0.0</div>
         <div class="kpi-sub" id="kTempSub">AMP (A)</div>
       </div>
@@ -1946,30 +1895,30 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         <div class="kpi-sub">RSSI -<span id="kRssi">0</span> DBM</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">LEISTUNG</div>
+        <div class="kpi-label">POWER</div>
         <div class="kpi-val"><span id="kPow">0</span><span style="font-size:12px"> W</span></div>
-        <div class="kpi-sub">SPITZE <span id="kPA">0.0</span> A</div>
+        <div class="kpi-sub">PEAK <span id="kPA">0.0</span> A</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">TEMPOLIMIT</div>
+        <div class="kpi-label">SPEED LIMIT</div>
         <div class="kpi-val" id="kLim">100%</div>
-        <div class="kpi-sub" id="kLimSub">POTI / AUS</div>
+        <div class="kpi-sub" id="kLimSub">POT / OFF</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">TAGESSTRECKE</div>
+        <div class="kpi-label">TRIP</div>
         <div class="kpi-val" id="kTrip">0.00</div>
         <div class="kpi-sub">KM</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">GESAMTSTRECKE</div>
+        <div class="kpi-label">ODOMETER</div>
         <div class="kpi-val" id="kOdo">0.0</div>
-        <div class="kpi-sub">KM INSGESAMT</div>
+        <div class="kpi-sub">KM TOTAL</div>
       </div>
     </div>
 
-    <div class="card crack-a">
+    <div class="card">
       <div class="card-head">
-        <span>MOTORAUSGABE &amp; PROFIL</span>
+        <span>MOTOR OUTPUT &amp; PROFILE</span>
         <div style="display:flex;gap:4px;">
           <button class="btn" id="prof0" onclick="setProfile(0)">P1 ECO</button>
           <button class="btn" id="prof1" onclick="setProfile(1)">P2 NORMAL</button>
@@ -1977,139 +1926,139 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         </div>
       </div>
       <div class="bar-wrap">
-        <div class="bar-meta"><span>GAS (AUSGABE)</span><span id="valSpeed">0</span></div>
+        <div class="bar-meta"><span>THROTTLE (OUTPUT)</span><span id="valSpeed">0</span></div>
         <div class="bar-track"><div class="bar-center"></div><div id="barSpeed" class="bar-fill"></div></div>
       </div>
       <div class="bar-wrap">
-        <div class="bar-meta"><span>LENKUNG (AUSGABE)</span><span id="valSteer">0</span></div>
+        <div class="bar-meta"><span>STEERING (OUTPUT)</span><span id="valSteer">0</span></div>
         <div class="bar-track"><div class="bar-center"></div><div id="barSteer" class="bar-fill"></div></div>
       </div>
       <div class="row" style="margin-top:8px;padding-bottom:0;">
-        <span class="mono" style="font-size:11px;color:var(--muted);">RAD L / R: <span id="kRpm">0 / 0</span></span>
-        <button class="btn" onclick="sendAction('reset_trip')">STRECKE ZURÜCKSETZEN</button>
-      </div>
-    </div>
-
-    <div class="card crack-b">
-      <div class="card-head">
-        <span>HANDY DIREKTSTEUERUNG</span>
-        <button id="btnWebArm" class="btn" onclick="toggleWebArm()">FREIGABE: AUS</button>
-      </div>
-      <div id="webPadContainer" class="pad-area">
-        <div id="padThr" class="touch-box">GAS (Y)<div id="knobThr" class="knob"></div></div>
-        <div id="padStr" class="touch-box">LENKUNG (X)<div id="knobStr" class="knob"></div></div>
-      </div>
-      <div class="aux-row">
-        <button id="btnAux1" class="btn">LICHT</button>
-        <button id="btnAux2" class="btn">HUPE (HALTEN)</button>
+        <span class="mono" style="font-size:11px;color:var(--muted);">WHEEL L / R: <span id="kRpm">0 / 0</span></span>
+        <button class="btn" onclick="sendAction('reset_trip')">RESET TRIP</button>
       </div>
     </div>
 
     <div class="card">
-      <div class="card-head"><span>LIVE VERLAUF (60 S)</span><span class="mono" id="chartNow">--</span></div>
+      <div class="card-head">
+        <span>PHONE DIRECT CONTROL</span>
+        <button id="btnWebArm" class="btn" onclick="toggleWebArm()">ENABLE: OFF</button>
+      </div>
+      <div id="webPadContainer" class="pad-area">
+        <div id="padThr" class="touch-box">THROTTLE (Y)<div id="knobThr" class="knob"></div></div>
+        <div id="padStr" class="touch-box">STEERING (X)<div id="knobStr" class="knob"></div></div>
+      </div>
+      <div class="aux-row">
+        <button id="btnAux1" class="btn">LIGHT</button>
+        <button id="btnAux2" class="btn">HORN (HOLD)</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span>LIVE HISTORY (60 S)</span><span class="mono" id="chartNow">--</span></div>
       <canvas id="chart" class="plot"></canvas>
-      <div class="legend"><span><i style="background:#5cc8ff"></i>TEMPO</span><span><i style="background:#ffb02e"></i>LEISTUNG</span></div>
+      <div class="legend"><span><i style="background:#38bdf8"></i>SPEED</span><span><i style="background:#f59e0b"></i>POWER</span></div>
     </div>
   </div>
 
   <!-- ===================== RC-MAP ===================== -->
   <div id="page-rcmap" class="page">
-    <div class="card chip">
+    <div class="card">
       <div class="card-head">
-        <span>LIVE CRSF KANÄLE (ER6 UART)</span>
+        <span>LIVE CRSF CHANNELS (ER6 UART)</span>
         <span id="rcFrameCnt" class="mono">0 PKTS</span>
       </div>
       <div class="ch-grid" id="chGrid"></div>
     </div>
 
     <div class="card">
-      <div class="card-head"><span>FAHR-FUNKTIONEN</span></div>
-      <div class="row"><span>Automatisch auf Fernbedienung wechseln, sobald verbunden</span><input type="checkbox" id="mAutoRc"></div>
-      <div class="row"><span>Gas</span><select id="mThr"></select></div>
-      <div class="row"><span>Lenkung</span><select id="mSteer"></select></div>
-      <div class="row"><span>Motorfreigabe (ARM-Schalter)</span><select id="mArm"></select></div>
-      <div class="row"><span>Profilschalter (3 Stufen)</span><select id="mProf"></select></div>
-      <div class="row"><span>Bremse / Halten</span><select id="mBrake"></select></div>
-      <div class="row"><span>Rückwärts-Schalter</span><select id="mRev"></select></div>
+      <div class="card-head"><span>DRIVING FUNCTIONS</span></div>
+      <div class="row"><span>Auto-switch to remote when connected</span><input type="checkbox" id="mAutoRc"></div>
+      <div class="row"><span>Throttle</span><select id="mThr"></select></div>
+      <div class="row"><span>Steering</span><select id="mSteer"></select></div>
+      <div class="row"><span>Motor enable (ARM switch)</span><select id="mArm"></select></div>
+      <div class="row"><span>Profile switch (3-position)</span><select id="mProf"></select></div>
+      <div class="row"><span>Brake / hold</span><select id="mBrake"></select></div>
+      <div class="row"><span>Reverse switch</span><select id="mRev"></select></div>
       <div class="row">
-        <span>Gas-Modus</span>
+        <span>Throttle mode</span>
         <select id="mBidir">
-          <option value="0">Nur vorwärts (1000–2000 µs)</option>
-          <option value="1">Vor und zurück (1500 µs = Mitte)</option>
+          <option value="0">Forward only (1000–2000 µs)</option>
+          <option value="1">Forward and reverse (1500 µs = center)</option>
         </select>
       </div>
       <div class="row">
-        <span>Richtung umkehren</span>
+        <span>Invert direction</span>
         <div style="display:flex;gap:12px;" class="mono">
-          <label><input type="checkbox" id="invThr"> GAS</label>
-          <label><input type="checkbox" id="invSteer"> LENKUNG</label>
+          <label><input type="checkbox" id="invThr"> THROTTLE</label>
+          <label><input type="checkbox" id="invSteer"> STEERING</label>
           <label><input type="checkbox" id="invArm"> ARM</label>
         </div>
       </div>
       <div class="row">
-        <span>Totzone (µs)</span>
+        <span>Deadzone (µs)</span>
         <input type="number" id="mDead" min="0" max="150" value="25" style="width:80px;">
       </div>
     </div>
 
-    <div class="card crack-b">
-      <div class="card-head"><span>SICHERHEIT &amp; ZUSATZ</span></div>
-      <div class="row"><span>Not-Aus (solange aktiv: sofort sperren)</span><select id="mKill"></select></div>
-      <div class="row"><span>Tempolimit (Poti)</span><select id="mLim"></select></div>
-      <div class="row"><span>Zusatz 1: Licht (Schalter)</span><select id="mAux1"></select></div>
-      <div class="row"><span>Zusatz 2: Hupe (Taster)</span><select id="mAux2"></select></div>
-      <div class="row"><span>Licht automatisch an, wenn freigegeben</span><input type="checkbox" id="aux1Auto"></div>
-      <div class="row"><span>Zusatz 1 invertiert (aktiv bei LOW)</span><input type="checkbox" id="aux1Inv"></div>
-      <div class="row"><span>Zusatz 2 invertiert (aktiv bei LOW)</span><input type="checkbox" id="aux2Inv"></div>
-      <div class="hint">Zusatz 1 = D1 (GPIO5), Zusatz 2 = D2 (GPIO4). Nur über MOSFET, Optokoppler oder Relais schalten.</div>
+    <div class="card">
+      <div class="card-head"><span>SAFETY &amp; AUXILIARY</span></div>
+      <div class="row"><span>Kill switch (locks instantly while active)</span><select id="mKill"></select></div>
+      <div class="row"><span>Speed limit (pot)</span><select id="mLim"></select></div>
+      <div class="row"><span>Aux 1: Light (switch)</span><select id="mAux1"></select></div>
+      <div class="row"><span>Aux 2: Horn (button)</span><select id="mAux2"></select></div>
+      <div class="row"><span>Light on automatically when armed</span><input type="checkbox" id="aux1Auto"></div>
+      <div class="row"><span>Aux 1 inverted (active LOW)</span><input type="checkbox" id="aux1Inv"></div>
+      <div class="row"><span>Aux 2 inverted (active LOW)</span><input type="checkbox" id="aux2Inv"></div>
+      <div class="hint">Aux 1 = D1 (GPIO5), Aux 2 = D2 (GPIO4). Switch loads only via MOSFET, optocoupler or relay. GPIO4/5 are the I2C pins on many boards.</div>
       <div style="margin-top:10px;display:flex;justify-content:flex-end;">
-        <button class="btn primary" onclick="saveRcMap()">BELEGUNG SPEICHERN</button>
+        <button class="btn primary" onclick="saveRcMap()">SAVE MAPPING</button>
       </div>
     </div>
   </div>
 
   <!-- ===================== TUNING ===================== -->
   <div id="page-tuning" class="page">
-    <div class="card crack-a">
-      <div class="card-head"><span>PROFIL BEARBEITEN</span><span class="mono" id="ptActive">AKTIV: --</span></div>
+    <div class="card">
+      <div class="card-head"><span>EDIT PROFILE</span><span class="mono" id="ptActive">ACTIVE: --</span></div>
       <div class="seg-group" style="grid-template-columns:repeat(3,1fr);margin-bottom:8px;">
         <button id="pt0" class="seg-btn" onclick="selectProfEdit(0)">P1 ECO</button>
         <button id="pt1" class="seg-btn" onclick="selectProfEdit(1)">P2 NORMAL</button>
         <button id="pt2" class="seg-btn" onclick="selectProfEdit(2)">P3 MAX</button>
       </div>
-      <div class="row"><span>Gas: Startwert (Anfahrwert)</span><input type="number" id="pSpd0" min="0" max="10000" style="width:90px;" oninput="drawCurve()"></div>
-      <div class="row"><span>Gas: Endwert (Maximum)</span><input type="number" id="pSpd" min="50" max="10000" style="width:90px;" oninput="drawCurve()"></div>
-      <div class="row"><span>Lenkung: Startwert</span><input type="number" id="pStr0" min="0" max="10000" style="width:90px;"></div>
-      <div class="row"><span>Lenkung: Endwert</span><input type="number" id="pStr" min="50" max="10000" style="width:90px;"></div>
-      <div class="row"><span>Gas-Expo (%)</span><input type="number" id="pTe" min="0" max="80" style="width:90px;" oninput="drawCurve()"></div>
-      <div class="row"><span>Lenkungs-Expo (%)</span><input type="number" id="pSe" min="0" max="80" style="width:90px;"></div>
-      <div class="row"><span>Beschleunigung (Schritt pro Zyklus)</span><input type="number" id="pRu" min="2" max="2000" style="width:90px;"></div>
-      <div class="row"><span>Verzögerung (Schritt pro Zyklus)</span><input type="number" id="pRd" min="2" max="4000" style="width:90px;"></div>
-      <div class="row"><span>Rückwärts max. (% vom Endwert)</span><input type="number" id="pRv" min="10" max="100" style="width:90px;" oninput="drawCurve()"></div>
-      <div class="hint">Der Startwert ist die Mindestausgabe, sobald das Gas die Totzone verlässt. Das hilft, wenn der Motor erst ab einem bestimmten Wert anläuft. Die Kurve zeigt: Gasstellung → Ausgabe. Werte über 1000 sind möglich, aber nur sinnvoll, wenn dein Board sie auch annimmt.</div>
+      <div class="row"><span>Throttle: start value</span><input type="number" id="pSpd0" min="0" max="10000" style="width:90px;" oninput="drawCurve()"></div>
+      <div class="row"><span>Throttle: end value (maximum)</span><input type="number" id="pSpd" min="50" max="10000" style="width:90px;" oninput="drawCurve()"></div>
+      <div class="row"><span>Steering: start value</span><input type="number" id="pStr0" min="0" max="10000" style="width:90px;"></div>
+      <div class="row"><span>Steering: end value</span><input type="number" id="pStr" min="50" max="10000" style="width:90px;"></div>
+      <div class="row"><span>Throttle expo (%)</span><input type="number" id="pTe" min="0" max="80" style="width:90px;" oninput="drawCurve()"></div>
+      <div class="row"><span>Steering expo (%)</span><input type="number" id="pSe" min="0" max="80" style="width:90px;"></div>
+      <div class="row"><span>Acceleration (step per cycle)</span><input type="number" id="pRu" min="2" max="2000" style="width:90px;"></div>
+      <div class="row"><span>Deceleration (step per cycle)</span><input type="number" id="pRd" min="2" max="4000" style="width:90px;"></div>
+      <div class="row"><span>Reverse max (% of end value)</span><input type="number" id="pRv" min="10" max="100" style="width:90px;" oninput="drawCurve()"></div>
+      <div class="hint">The start value is the minimum output as soon as the throttle leaves the deadzone. It helps when the motor only spins up from a certain value. The curve shows throttle position → output. Values above 1000 are possible, but only useful if your board accepts them.</div>
       <canvas id="curve" class="plot tall"></canvas>
       <div style="margin-top:10px;display:flex;justify-content:flex-end;">
-        <button class="btn primary" onclick="saveProf()">PROFIL SPEICHERN</button>
+        <button class="btn primary" onclick="saveProf()">SAVE PROFILE</button>
       </div>
     </div>
 
-    <div class="card chip">
-      <div class="card-head"><span>FAHRZEUG &amp; SENSORIK</span></div>
-      <div class="row"><span>Raddurchmesser (mm) [267=10.5", 318=13"]</span><input type="number" id="tWheel" min="100" max="600" style="width:90px;"></div>
-      <div class="row"><span>Spannungskorrektur (Faktor)</span><input type="number" id="tVcal" step="0.01" min="0.80" max="1.20" style="width:90px;"></div>
-      <div class="row"><span>Lenkung bei Vollgas verringern (%)</span><input type="number" id="tStrRed" min="0" max="80" style="width:90px;"></div>
-      <div class="row"><span>Lenk-Trimmung Fernbedienung (µs)</span><input type="number" id="tTrim" min="-150" max="150" style="width:90px;"></div>
+    <div class="card">
+      <div class="card-head"><span>VEHICLE &amp; SENSORS</span></div>
+      <div class="row"><span>Wheel diameter (mm) [267=10.5", 318=13"]</span><input type="number" id="tWheel" min="100" max="600" style="width:90px;"></div>
+      <div class="row"><span>Voltage calibration (factor)</span><input type="number" id="tVcal" step="0.01" min="0.80" max="1.20" style="width:90px;"></div>
+      <div class="row"><span>Reduce steering at full throttle (%)</span><input type="number" id="tStrRed" min="0" max="80" style="width:90px;"></div>
+      <div class="row"><span>Steering trim, remote (µs)</span><input type="number" id="tTrim" min="-150" max="150" style="width:90px;"></div>
     </div>
 
     <div class="card">
-      <div class="card-head"><span>AKKU-SCHUTZ &amp; KOMFORT</span></div>
-      <div class="row"><span>Schonmodus unterhalb (V)</span><input type="number" id="tBatWarn" step="0.1" min="25" max="43" style="width:90px;"></div>
-      <div class="row"><span>Schonmodus-Leistung (%)</span><input type="number" id="tBatLimp" min="20" max="100" style="width:90px;"></div>
-      <div class="row"><span>Fehler E06 unterhalb (V)</span><input type="number" id="tBatCut" step="0.1" min="25" max="43" style="width:90px;"></div>
-      <div class="row"><span>Tempolimit-Minimum am Poti (%)</span><input type="number" id="tLimMin" min="5" max="100" style="width:90px;"></div>
-      <div class="row"><span>Automatisch sperren bei Leerlauf (Min., 0 = aus)</span><input type="number" id="tIdle" min="0" max="60" style="width:90px;"></div>
+      <div class="card-head"><span>BATTERY PROTECTION &amp; COMFORT</span></div>
+      <div class="row"><span>Limp mode below (V)</span><input type="number" id="tBatWarn" step="0.1" min="25" max="43" style="width:90px;"></div>
+      <div class="row"><span>Limp mode power (%)</span><input type="number" id="tBatLimp" min="20" max="100" style="width:90px;"></div>
+      <div class="row"><span>Error E06 below (V)</span><input type="number" id="tBatCut" step="0.1" min="25" max="43" style="width:90px;"></div>
+      <div class="row"><span>Speed limit minimum at pot (%)</span><input type="number" id="tLimMin" min="5" max="100" style="width:90px;"></div>
+      <div class="row"><span>Auto-lock when idle (min, 0 = off)</span><input type="number" id="tIdle" min="0" max="60" style="width:90px;"></div>
       <div style="margin-top:10px;display:flex;justify-content:flex-end;">
-        <button class="btn primary" onclick="saveTuning()">SPEICHERN</button>
+        <button class="btn primary" onclick="saveTuning()">SAVE</button>
       </div>
     </div>
   </div>
@@ -2119,14 +2068,14 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     <div class="card">
       <div class="card-head"><span>STM32 / GD32 UART (D5=RX, D6=TX)</span></div>
       <div class="row">
-        <span>Firmware-Protokoll</span>
+        <span>Firmware protocol</span>
         <select id="uProto" onchange="onProtoChange()">
           <option value="0" selected>0: ROBODURDEN GEN2</option>
           <option value="1">1: EFERU FOC</option>
         </select>
       </div>
       <div class="row">
-        <span>UART Baudrate</span>
+        <span>UART baud rate</span>
         <select id="uBaud" onchange="sendUartCfg()">
           <option value="9600">9600</option>
           <option value="19200" selected>19200 (RoboDurden)</option>
@@ -2137,7 +2086,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         </select>
       </div>
       <div class="row">
-        <span>Checksum-Algorithmus</span>
+        <span>Checksum algorithm</span>
         <select id="uCrcMode" onchange="sendUartCfg()">
           <option value="0">0: AUTO-DETECT</option>
           <option value="1">1: EFERU XOR</option>
@@ -2154,83 +2103,83 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
           <option value="12">12: CRC16-MODBUS (BE)</option>
           <option value="13">13: CRC16-CCITT-F (BE)</option>
           <option value="14">14: CRC16-XMODEM (BE)</option>
-          <option value="15">15: EFERU ~XOR (Invertiert)</option>
+          <option value="15">15: EFERU ~XOR (inverted)</option>
           <option value="16">16: WORD SUM16</option>
         </select>
       </div>
       <div class="row">
-        <span>Sendeintervall zum Board (ms)</span>
+        <span>Send interval to board (ms)</span>
         <input type="number" id="uTxMs" min="10" max="100" value="25" style="width:85px;" onchange="sendUartCfg()">
       </div>
-      <div class="row"><span>Checksummen ignorieren</span><input type="checkbox" id="dIgnCrc" onchange="sendUartCfg()"></div>
-      <div class="row"><span>Senden zum Board pausieren</span><input type="checkbox" id="dPauseTx" onchange="sendUartCfg()"></div>
+      <div class="row"><span>Ignore checksums</span><input type="checkbox" id="dIgnCrc" onchange="sendUartCfg()"></div>
+      <div class="row"><span>Pause sending to board</span><input type="checkbox" id="dPauseTx" onchange="sendUartCfg()"></div>
     </div>
 
-    <div class="card crack-b">
+    <div class="card">
       <div class="card-head">
         <span>FRAME ANALYZER (LIVE)</span>
-        <button class="btn" onclick="sendAction('reset_uart_stats')">ZÄHLER ZURÜCKSETZEN</button>
+        <button class="btn" onclick="sendAction('reset_uart_stats')">RESET COUNTERS</button>
       </div>
-      <div class="row"><span>Aktiver CRC-Typ</span><span class="mono" id="dCrcName" style="color:var(--ok)">--</span></div>
+      <div class="row"><span>Active CRC type</span><span class="mono" id="dCrcName" style="color:var(--ok)">--</span></div>
       <div class="row"><span>Frames OK / CRC-Fail / Short</span><span class="mono" id="dStmStats">0 / 0 / 0</span></div>
       <div class="row"><span>Header Hits / Rate / dt</span><span class="mono" id="dStmRate">0 / 0 B/s / -- ms</span></div>
-      <div class="row"><span>Letzte Checksumme (RX vs CALC)</span><span class="mono" id="dCrcCmp">-- vs --</span></div>
-      <div class="row"><span>Roh-Decode (V / Amp|Temp / L,R)</span><span class="mono" id="dRawDec">--</span></div>
+      <div class="row"><span>Last checksum (RX vs CALC)</span><span class="mono" id="dCrcCmp">-- vs --</span></div>
+      <div class="row"><span>Raw decode (V / Amp|Temp / L,R)</span><span class="mono" id="dRawDec">--</span></div>
       <div style="margin-top:6px;">
-        <div style="font-size:10px;color:var(--muted);" id="dFrameLabel">LETZTES FRAME:</div>
+        <div style="font-size:10px;color:var(--muted);" id="dFrameLabel">LAST FRAME:</div>
         <div class="hex-dump" id="dFullFrame">--</div>
       </div>
       <div style="margin-top:6px;">
-        <div style="font-size:10px;color:var(--muted);">LETZTE 8 BYTES (TAIL):</div>
+        <div style="font-size:10px;color:var(--muted);">LAST 8 BYTES (TAIL):</div>
         <div class="hex-dump" id="dRawHex">--</div>
       </div>
     </div>
 
     <div class="card">
-      <div class="card-head"><span>DIAGNOSE &amp; SYSTEM</span></div>
-      <div class="row"><span>Fehlerfenster immer anzeigen</span><input type="checkbox" id="dShowErr" onchange="sendShowErr()"></div>
-      <div class="row"><span>Pin-Schleifentest (Brücke D5–D6 nötig!)</span><button class="btn" onclick="sendAction('loopback')">TEST</button></div>
-      <div class="row"><span>CRSF Chan / Stats / CRC-Fehler</span><span class="mono" id="dCrsfStats">0 / 0 / 0</span></div>
-      <div class="row"><span>Freier Speicher / Laufzeit</span><span class="mono" id="dSys">-- / --</span></div>
-      <div class="row"><span>Firmware per Browser aktualisieren (.bin)</span><button class="btn" onclick="location.href='/update'">UPDATE</button></div>
-      <div class="hint">Anmeldung: admin + AP-Passwort. In der Arduino IDE: Sketch → Kompilierte Binärdatei exportieren.</div>
+      <div class="card-head"><span>DIAGNOSTICS &amp; SYSTEM</span></div>
+      <div class="row"><span>Always show error window</span><input type="checkbox" id="dShowErr" onchange="sendShowErr()"></div>
+      <div class="row"><span>Pin loopback test (bridge D5–D6 required!)</span><button class="btn" onclick="sendAction('loopback')">TEST</button></div>
+      <div class="row"><span>CRSF Chan / Stats / CRC errors</span><span class="mono" id="dCrsfStats">0 / 0 / 0</span></div>
+      <div class="row"><span>Free heap / uptime</span><span class="mono" id="dSys">-- / --</span></div>
+      <div class="row"><span>Update firmware via browser (.bin)</span><button class="btn" onclick="location.href='/update'">UPDATE</button></div>
+      <div class="hint">Login: admin + AP password. In the Arduino IDE: Sketch → Export compiled binary.</div>
     </div>
 
-    <div class="card chip">
-      <div class="card-head"><span>WLAN</span><span class="mono" id="wIp">STA: --</span></div>
-      <div class="row"><span>Router-Name (leer = nur eigenes Netz)</span><input type="text" id="wSsid" maxlength="31"></div>
-      <div class="row"><span>Router-Passwort</span><input type="password" id="wPass" maxlength="31"></div>
-      <div class="row"><span>Eigenes Netz: Name</span><input type="text" id="aSsid" maxlength="23"></div>
-      <div class="row"><span>Eigenes Netz: Passwort (min. 8 Zeichen, leer = unverändert)</span><input type="password" id="aPass" maxlength="23"></div>
+    <div class="card">
+      <div class="card-head"><span>WI-FI</span><span class="mono" id="wIp">STA: --</span></div>
+      <div class="row"><span>Router name (empty = own network only)</span><input type="text" id="wSsid" maxlength="31"></div>
+      <div class="row"><span>Router password</span><input type="password" id="wPass" maxlength="31"></div>
+      <div class="row"><span>Own network: name</span><input type="text" id="aSsid" maxlength="23"></div>
+      <div class="row"><span>Own network: password (min. 8 chars, empty = unchanged)</span><input type="password" id="aPass" maxlength="23"></div>
       <div style="margin-top:10px;display:flex;justify-content:space-between;gap:8px;">
-        <button class="btn danger" onclick="sendAction('reboot')">ESP NEUSTART</button>
+        <button class="btn danger" onclick="sendAction('reboot')">REBOOT ESP</button>
         <div style="display:flex;gap:8px;">
-          <button class="btn" onclick="saveAp()">EIGENES NETZ SPEICHERN</button>
-          <button class="btn primary" onclick="saveWifi()">ROUTER SPEICHERN</button>
+          <button class="btn" onclick="saveAp()">SAVE OWN NETWORK</button>
+          <button class="btn primary" onclick="saveWifi()">SAVE ROUTER</button>
         </div>
       </div>
-      <div class="hint">WLAN-Änderungen gelten nach dem Neustart.</div>
+      <div class="hint">Wi-Fi changes apply after a reboot.</div>
     </div>
   </div>
 
   <!-- ===================== TERMINAL ===================== -->
   <div id="page-term" class="page">
-    <div class="card crack-a">
+    <div class="card">
       <div class="card-head">
-        <span>TERMINAL / EREIGNISPROTOKOLL</span>
+        <span>TERMINAL / EVENT LOG</span>
         <div class="tbtns">
           <button class="btn" onclick="termQuick('status')">STATUS</button>
           <button class="btn" onclick="termQuick('ch')">CH</button>
           <button class="btn" onclick="termQuick('dump')">DUMP</button>
-          <button class="btn" onclick="termQuick('help')">HILFE</button>
-          <button class="btn" onclick="termClear()">LEEREN</button>
+          <button class="btn" onclick="termQuick('help')">HELP</button>
+          <button class="btn" onclick="termClear()">CLEAR</button>
         </div>
       </div>
       <div id="termOut" class="term"></div>
       <div class="term-in">
         <span class="prompt">&gt;</span>
-        <input type="text" id="termIn" maxlength="100" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="help = Befehlsliste">
-        <button class="btn primary" onclick="termSend()">SENDEN</button>
+        <input type="text" id="termIn" maxlength="100" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="help = list commands">
+        <button class="btn primary" onclick="termSend()">SEND</button>
       </div>
     </div>
   </div>
@@ -2238,15 +2187,15 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 
 <script>
 const ERR_DEFS = [
-  "E00: ALLES IN ORDNUNG",
-  "E01: BOARD ANTWORTET NICHT (>600 ms)",
-  "E02: BOARD-PRÜFSUMME FEHLERHAFT",
-  "E03: HANDY-VERBINDUNG ABGERISSEN (>350 ms)",
-  "E04: FUNKVERBINDUNG VERLOREN (FAILSAFE)",
-  "E05: FREIGABE GESPERRT (ARM AUS / GAS NULL / NOT-AUS)",
-  "E06: AKKUSPANNUNG ZU NIEDRIG",
-  "E07: BOARD ÜBERHITZT (>65 °C)",
-  "E08: PIN-SCHLEIFENTEST FEHLGESCHLAGEN"
+  "E00: ALL OK",
+  "E01: BOARD NOT RESPONDING (>600 ms)",
+  "E02: BOARD CHECKSUM ERROR",
+  "E03: PHONE LINK LOST (>350 ms)",
+  "E04: RADIO LINK LOST (FAILSAFE)",
+  "E05: ARM INTERLOCK (ARM OFF / THROTTLE NOT ZERO / KILL)",
+  "E06: BATTERY VOLTAGE TOO LOW",
+  "E07: BOARD OVERTEMP (>65 °C)",
+  "E08: PIN LOOPBACK TEST FAILED"
 ];
 
 const $ = id => document.getElementById(id);
@@ -2297,7 +2246,7 @@ function initUi() {
 
   const optional = ['mProf','mBrake','mRev','mKill','mLim','mAux1','mAux2'];
   ['mThr','mSteer','mArm'].concat(optional).forEach(id => {
-    let h = optional.indexOf(id) >= 0 ? '<option value="255">DEAKTIVIERT</option>' : '';
+    let h = optional.indexOf(id) >= 0 ? '<option value="255">DISABLED</option>' : '';
     for (let i = 0; i < 16; i++) h += `<option value="${i}">CH ${i+1}</option>`;
     $(id).innerHTML = h;
   });
@@ -2305,8 +2254,6 @@ function initUi() {
   setupTouchPad('padThr', 'knobThr', true);
   setupTouchPad('padStr', 'knobStr', false);
   setupAuxButtons();
-
-  try { if (localStorage.getItem('fx') === '0') setFx(false); } catch (e) {}
 
   $('termIn').addEventListener('keydown', e => {
     if (e.key === 'Enter') termSend();
@@ -2321,16 +2268,6 @@ function initUi() {
 
   document.addEventListener('visibilitychange', () => { if (document.hidden && webArmed) disarmWeb(); });
   window.addEventListener('resize', () => { drawChart(); drawCurve(); });
-}
-
-function setFx(on) {
-  document.body.classList.toggle('lowfx', !on);
-  el('fxBtn').classList.toggle('on', on);
-}
-function toggleFx() {
-  const on = document.body.classList.contains('lowfx');
-  setFx(on);
-  try { localStorage.setItem('fx', on ? '1' : '0'); } catch (e) {}
 }
 
 function renderLoop60Fps() {
@@ -2394,7 +2331,7 @@ function connectWs() {
       case 'cfg':  applyConfigToUi(d); break;
       case 'prof': applyProfiles(d); break;
       case 'log':  termAdd(d.t, 'tl'); break;
-      case 'term': termAdd(d.t, /fehler|unbekannt|error/i.test(d.t) ? 'te' : 'to'); break;
+      case 'term': termAdd(d.t, /error|unknown/i.test(d.t) ? 'te' : 'to'); break;
     }
   };
 }
@@ -2407,13 +2344,13 @@ function setBadge(id, txt, cls) {
 }
 
 function updateFastTelemetry(d) {
-  setBadge('bRc', d.rcOk ? `ELRS: ${d.lq}%` : 'ELRS: AUS', d.rcOk ? 'ok' : 'warn');
-  setBadge('bStm', d.stmOk ? 'BOARD: OK' : 'BOARD: WARTET', d.stmOk ? 'ok' : 'warn');
-  setBadge('bArm', d.kill ? 'NOT-AUS' : (d.armed ? 'FREIGEGEBEN' : 'GESPERRT'), d.kill ? 'err' : (d.armed ? 'err' : ''));
+  setBadge('bRc', d.rcOk ? `ELRS: ${d.lq}%` : 'ELRS: OFF', d.rcOk ? 'ok' : 'warn');
+  setBadge('bStm', d.stmOk ? 'BOARD: OK' : 'BOARD: WAIT', d.stmOk ? 'ok' : 'warn');
+  setBadge('bArm', d.kill ? 'KILL' : (d.armed ? 'ARMED' : 'LOCKED'), d.kill ? 'err' : (d.armed ? 'err' : ''));
 
   el('src0').classList.toggle('active', d.src === 0);
   el('src1').classList.toggle('active', d.src === 1);
-  setText('activeSrcLabel', 'MODUS: ' + (d.src === 0 ? 'FERNBEDIENUNG' : 'HANDY'));
+  setText('activeSrcLabel', 'MODE: ' + (d.src === 0 ? 'REMOTE' : 'PHONE'));
 
   const padBox = el('webPadContainer');
   if (d.src === 0) {
@@ -2443,10 +2380,10 @@ function updateFastTelemetry(d) {
   setText('kMinV', d.minV < 90 ? d.minV.toFixed(1) : '--');
   if (d.proto === 0) {
     setText('kTemp', d.amp.toFixed(2));
-    setText('kTempSub', 'GESAMTSTROM (A)');
+    setText('kTempSub', 'TOTAL CURRENT (A)');
   } else {
     setText('kTemp', d.temp.toFixed(1));
-    setText('kTempSub', 'BOARD-TEMP. (°C)');
+    setText('kTempSub', 'BOARD TEMP (°C)');
   }
   setText('kLq', d.lq + '%');
   setText('kRssi', d.rssi);
@@ -2456,13 +2393,13 @@ function updateFastTelemetry(d) {
   setText('kPow', Math.round(d.w));
   setText('kPA', d.pA.toFixed(1));
   setText('kLim', d.lim + '%');
-  setText('kLimSub', d.limp ? 'AKKU-SCHONMODUS' : (d.lim < 100 ? 'POTI AKTIV' : 'VOLL'));
+  setText('kLimSub', d.limp ? 'BATTERY LIMP' : (d.lim < 100 ? 'POT ACTIVE' : 'FULL'));
 
   for (let i = 0; i < 3; i++) el('prof' + i).classList.toggle('primary', d.prof === i);
   activeProfNow = d.prof;
   const nsS = Math.max(1000, profData[d.prof][0]), nsT = Math.max(1000, profData[d.prof][1]);
   if (nsS !== barScaleSpd || nsT !== barScaleStr) { barScaleSpd = nsS; barScaleStr = nsT; lastRenderSpd = null; lastRenderStr = null; }
-  setText('ptActive', 'AKTIV: P' + (d.prof + 1));
+  setText('ptActive', 'ACTIVE: P' + (d.prof + 1));
 
   el('btnAux1').classList.toggle('lit', !!d.a1);
   el('btnAux2').classList.toggle('lit', !!d.a2);
@@ -2481,11 +2418,11 @@ function updateFastTelemetry(d) {
   const show = (hasFault || manualErrPin) ? 'block' : 'none';
   if (errWin.style.display !== show) errWin.style.display = show;
   if (show === 'block') {
-    setText('errWinTag', hasFault ? `AKTIV: E0${d.err}` : 'MANUELL');
+    setText('errWinTag', hasFault ? `ACTIVE: E0${d.err}` : 'MANUAL');
     for (let i = 0; i < ERR_DEFS.length; i++) {
       const active = (i === d.err && i !== 0);
       el('erow' + i).classList.toggle('triggered', active);
-      setText('estat' + i, active ? 'FEHLER' : (i === 0 && d.err === 0 ? 'AKTIV' : 'OK'));
+      setText('estat' + i, active ? 'FAULT' : (i === 0 && d.err === 0 ? 'ACTIVE' : 'OK'));
     }
   }
 }
@@ -2499,10 +2436,10 @@ function updateDebugTelemetry(d) {
     }
   }
   setText('rcFrameCnt', d.rcPkts + ' PKTS');
-  setText('dCrcName', d.crcName || 'SUCHE...');
+  setText('dCrcName', d.crcName || 'SCANNING...');
   setText('dRawHex', d.rawHex || '--');
   setText('dFullFrame', d.fullHex || '--');
-  setText('dFrameLabel', `LETZTES ${d.fLen}-BYTE FRAME:`);
+  setText('dFrameLabel', `LAST ${d.fLen}-BYTE FRAME:`);
   setText('dStmStats', `${d.stmPkts} / ${d.stmCrc} / ${d.stmShort}`);
   setText('dStmRate', `${d.stmHdr} / ${d.stmBps} B/s / ${d.stmDt} ms`);
   setText('dCrcCmp', `0x${d.rxCrc} vs 0x${d.calcCrc}`);
@@ -2627,8 +2564,8 @@ function drawChart() {
   for (let i = 1; i < 4; i++) { g.beginPath(); g.moveTo(0, (h / 4) * i); g.lineTo(w, (h / 4) * i); g.stroke(); }
   const mS = Math.max(10, Math.max.apply(null, chS.concat([0])));
   const mW = Math.max(200, Math.max.apply(null, chW.concat([0])));
-  plotLine(g, chW, '#ffb02e', mW, w, h);
-  plotLine(g, chS, '#5cc8ff', mS, w, h);
+  plotLine(g, chW, '#f59e0b', mW, w, h);
+  plotLine(g, chS, '#38bdf8', mS, w, h);
   setText('chartNow', `${lastSpd.toFixed(1)} km/h  ${Math.round(lastPow)} W`);
 }
 
@@ -2661,7 +2598,7 @@ function drawCurve() {
     const py = mid - (y / maxY) * (mid - 6);
     if (first) { g.moveTo(px, py); first = false; } else g.lineTo(px, py);
   }
-  g.strokeStyle = '#ffb02e'; g.lineWidth = 2; g.lineJoin = 'round'; g.stroke();
+  g.strokeStyle = '#f59e0b'; g.lineWidth = 2; g.lineJoin = 'round'; g.stroke();
 
   g.fillStyle = 'rgba(255,255,255,0.45)'; g.font = '10px ui-monospace, monospace';
   g.fillText('+' + p.spd, w - 44, 12);
@@ -2669,7 +2606,7 @@ function drawCurve() {
   g.fillText('START ' + p.spd0, w / 2 + 6, mid - 6);
 }
 
-/* ---------------- Steuerung ---------------- */
+/* ---------------- Control ---------------- */
 function setSource(s) { disarmWeb(); send(`SET_SRC:${s}`); }
 function setProfile(p) { send(`SET_PROF:${p}`); }
 
@@ -2687,7 +2624,7 @@ function toggleWebArm() {
 
 function updateWebArmBtn() {
   const b = el('btnWebArm');
-  const t = webArmed ? 'FREIGABE: AN' : 'FREIGABE: AUS';
+  const t = webArmed ? 'ENABLE: ON' : 'ENABLE: OFF';
   if (b.textContent !== t) b.textContent = t;
   b.className = webArmed ? 'btn armed' : 'btn';
 }
@@ -2728,7 +2665,7 @@ function setupAuxButtons() {
   horn.addEventListener('pointercancel', stop);
 }
 
-/* ---------------- Speichern ---------------- */
+/* ---------------- Save ---------------- */
 function saveRcMap() {
   const v = id => $(id).value;
   const c = id => ($(id).checked ? 1 : 0);
@@ -2766,7 +2703,7 @@ function termAdd(text, cls) {
   const box = $('termOut');
   const near = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
   const d = document.createElement('div');
-  d.className = (/E0[1-8]|fehler|NOT-AUS aktiv|verloren|abgerissen/i.test(text) && cls === 'tl') ? 'te' : cls;
+  d.className = (/E0[1-8]|error|kill active|lost|dropped|rejected/i.test(text) && cls === 'tl') ? 'te' : cls;
   d.textContent = text;
   box.appendChild(d);
   while (box.childNodes.length > 400) box.removeChild(box.firstChild);
@@ -2783,7 +2720,7 @@ function termSend() {
   histPos = cmdHist.length;
   termAdd('> ' + v, 'ti');
   if (v.toLowerCase() === 'clear') { termClear(); return; }
-  if (!send('CMD:' + v)) termAdd('Fehler: keine WebSocket-Verbindung', 'te');
+  if (!send('CMD:' + v)) termAdd('Error: no WebSocket connection', 'te');
 }
 
 function termQuick(c) { $('termIn').value = c; termSend(); }
@@ -2803,13 +2740,13 @@ static void ipToStr(IPAddress a, char *out, size_t n) {
 }
 
 void sendConfigJson(uint8_t clientNum) {
-  char ssidEsc[72], apEsc[56], ip[20];
+  static char ssidEsc[72], apEsc[56], ip[20];
   jsonEscape(cfg.staSsid, ssidEsc, sizeof(ssidEsc));
   jsonEscape(cfg.apSsid, apEsc, sizeof(apEsc));
   ip[0] = '\0';
   if (WiFi.status() == WL_CONNECTED) ipToStr(WiFi.localIP(), ip, sizeof(ip));
 
-  char buf[1024];
+  static char buf[1024];
   snprintf(buf, sizeof(buf),
     "{\"type\":\"cfg\",\"autoRc\":%d,\"chThr\":%u,\"chSteer\":%u,\"chArm\":%u,\"chProf\":%u,\"chBrake\":%u,\"chRev\":%u,"
     "\"bidir\":%d,\"invThr\":%d,\"invStr\":%d,\"invArm\":%d,\"dead\":%u,"
@@ -2830,7 +2767,7 @@ void sendConfigJson(uint8_t clientNum) {
 }
 
 void sendProfilesJson(uint8_t clientNum) {
-  char buf[320];
+  static char buf[320];
   int n = snprintf(buf, sizeof(buf), "{\"type\":\"prof\",\"act\":%u,\"p\":[", profIdx());
   for (uint8_t i = 0; i < 3; i++) {
     ProfileConfig &p = cfg.profiles[i];
@@ -2852,7 +2789,7 @@ void broadcastFastTelemetry() {
   bool statsFresh = (linkStats.lastStatsMs > 0) && ((now - linkStats.lastStatsMs) < 1200);
   uint8_t lq = statsFresh ? linkStats.lq : 0;   // keine "Geister"-LQ nach Link-Verlust
 
-  char buf[480];
+  static char buf[480];
   snprintf(buf, sizeof(buf),
     "{\"type\":\"fast\",\"err\":%u,\"src\":%u,\"proto\":%u,\"rcOk\":%d,\"stmOk\":%d,\"armed\":%d,"
     "\"spd\":%.1f,\"peak\":%.1f,\"v\":%.2f,\"pct\":%u,\"minV\":%.1f,\"temp\":%.1f,\"amp\":%.2f,\"pA\":%.1f,\"w\":%.0f,"
@@ -2874,12 +2811,12 @@ void broadcastDebugTelemetry() {
   if (state.uiActiveTab != 1 && state.uiActiveTab != 3) return;
   if (ESP.getFreeHeap() < 14000) return;
 
-  char hexStr[32];
+  static char hexStr[32];
   snprintf(hexStr, sizeof(hexStr), "%02X %02X %02X %02X %02X %02X %02X %02X",
            rawTail[0], rawTail[1], rawTail[2], rawTail[3],
            rawTail[4], rawTail[5], rawTail[6], rawTail[7]);
 
-  char fullHex[80];
+  static char fullHex[80];
   int pos = 0;
   uint8_t fLen = constrain(lastFrameLen, (uint8_t)18, (uint8_t)MAX_RX_FRAME_LEN);
   for (uint8_t i = 0; i < fLen; i++) {
@@ -2887,9 +2824,9 @@ void broadcastDebugTelemetry() {
   }
 
   uint8_t activeCrc = (cfg.crcMode > 0) ? cfg.crcMode : state.detectedCrcMode;
-  const char *crcLabel = (activeCrc > 0 && activeCrc < CRC_MODE_COUNT) ? CRC_MODE_NAMES[activeCrc] : "SUCHE...";
+  const char *crcLabel = (activeCrc > 0 && activeCrc < CRC_MODE_COUNT) ? CRC_MODE_NAMES[activeCrc] : "SCANNING...";
 
-  char buf[820];
+  static char buf[820];
   snprintf(buf, sizeof(buf),
     "{\"type\":\"dbg\",\"fLen\":%u,\"rcPkts\":%lu,\"rcStats\":%lu,\"rcCrc\":%lu,"
     "\"stmPkts\":%lu,\"stmCrc\":%lu,\"stmShort\":%lu,\"stmHdr\":%lu,\"stmBps\":%lu,\"stmDt\":%u,"
@@ -2914,12 +2851,12 @@ void onWsEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t length) {
   if (type == WStype_CONNECTED) {
     state.uiActiveTab = 0;   // neuer Client startet immer auf dem Drive-Tab
     IPAddress rip = webSocket.remoteIP(num);
-    klog("WS-Client %u verbunden (%u.%u.%u.%u)", num, rip[0], rip[1], rip[2], rip[3]);
+    klog("WS client %u connected (%u.%u.%u.%u)", num, rip[0], rip[1], rip[2], rip[3]);
     return;
   }
   if (type == WStype_DISCONNECTED) {
     if (termClient == (int8_t)num) termClient = -1;
-    klog("WS-Client %u getrennt", num);
+    klog("WS client %u disconnected", num);
     return;
   }
   if (type != WStype_TEXT || length == 0) return;
@@ -2994,7 +2931,7 @@ void onWsEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t length) {
       state.rcArmed         = false;     // nach Mapping-Aenderung muss neu armiert werden
       state.armSwitchWasLow = false;
       markConfigDirty();
-      klog("RC-Mapping gespeichert");
+      klog("RC mapping saved");
       sendConfigJson(num);
     }
   } else if (strncmp(msg, "SAVE_EXT:", 9) == 0) {
@@ -3027,7 +2964,7 @@ void onWsEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t length) {
       e.revLimitPct = (uint8_t)constrain(rv, 10, 100);
       sanitizeExt();
       markConfigDirty();
-      klog("Profil P%d gespeichert", idx + 1);
+      klog("Profile P%d saved", idx + 1);
       sendProfilesJson(num);
     }
   } else if (strncmp(msg, "SAVE_TUN:", 9) == 0) {
@@ -3045,7 +2982,7 @@ void onWsEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t length) {
       ext.limitMinPct      = (uint8_t)constrain(lm, 5, 100);
       ext.idleDisarmMin    = (uint8_t)constrain(idle, 0, 60);
       markConfigDirty();
-      klog("Tuning gespeichert");
+      klog("Tuning saved");
       sendConfigJson(num);
     }
   } else if (strncmp(msg, "SAVE_UART:", 10) == 0) {
@@ -3077,7 +3014,7 @@ void onWsEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t length) {
       strncpy(cfg.staPass, sep + 1, sizeof(cfg.staPass) - 1);
       cfg.staPass[sizeof(cfg.staPass) - 1] = '\0';
       markConfigDirty();
-      klog("Router-WLAN gespeichert (Neustart noetig)");
+      klog("Router Wi-Fi saved (reboot needed)");
     }
   } else if (strncmp(msg, "SAVE_AP:", 8) == 0) {
     const char *sep = strchr(msg + 8, '|');
@@ -3089,9 +3026,9 @@ void onWsEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t length) {
         cfg.apSsid[sLen] = '\0';
         if (strlen(pw) >= 8) strlcpy(cfg.apPass, pw, sizeof(cfg.apPass));
         markConfigDirty();
-        klog("AP gespeichert (Neustart noetig)");
+        klog("AP saved (reboot needed)");
       } else {
-        klog("AP-Fehler: Name 1-23 Zeichen, Passwort min. 8");
+        klog("AP error: name 1-23 chars, password min. 8");
       }
     }
   } else if (strncmp(msg, "ACT:", 4) == 0) {
@@ -3105,7 +3042,7 @@ void onWsEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t length) {
       state.tripKm = 0.0f; state.peakSpeedKmh = 0.0f; state.minVoltageV = 99.9f; state.peakAmp = 0.0f;
     }
     else if (strcmp(act, "reboot") == 0) {
-      if (isArmed()) klog("Reboot abgelehnt: ARMED");
+      if (isArmed()) klog("Reboot rejected: ARMED");
       else doReboot();
     }
   }
@@ -3152,93 +3089,18 @@ static void applyAuxOutputs() {
 }
 
 // ============================================================================
-// SETUP & MAIN LOOP
+// CONTROL TASKS, PAGE SERVING, SETUP & MAIN LOOP
 // ============================================================================
 bool staConnecting = false;
 
-void setup() {
-  pinMode(PIN_LED, OUTPUT);
-  digitalWrite(PIN_LED, HIGH);
-
-  // Hilfsausgaenge sofort in sicheren (inaktiven) Zustand, Inversion wird nach loadConfig() beachtet
-  pinMode(PIN_AUX1, OUTPUT);
-  pinMode(PIN_AUX2, OUTPUT);
-  digitalWrite(PIN_AUX1, LOW);
-  digitalWrite(PIN_AUX2, LOW);
-
-  WiFi.persistent(false);              // keine WLAN-Daten bei jedem Start in den Flash schreiben
-  WiFi.setSleepMode(WIFI_NONE_SLEEP);
-
-  if (!LittleFS.begin()) {             // Dateisystem defekt/leer -> einmal formatieren
-    LittleFS.format();
-    LittleFS.begin();
-  }
-  loadConfig();
-  state.detectedCrcMode = (cfg.protoMode == PROTO_ROBO) ? 5 : 1;
-  digitalWrite(PIN_AUX1, ext.aux1Inv ? HIGH : LOW);
-  digitalWrite(PIN_AUX2, ext.aux2Inv ? HIGH : LOW);
-
-  // Hardware UART0 RX auf D7 (GPIO13) mit 512B FIFO gegen CRSF-Drops
-  Serial.setRxBufferSize(512);
-  Serial.begin(CRSF_BAUD);
-  Serial.swap();
-  pinMode(15, INPUT);
-
-  // Hardware UART1 TX auf D4 (GPIO2) fuer CRSF Batterie-Telemetrie zum ER6
-  Serial1.begin(CRSF_BAUD);
-
-  // SoftwareSerial fuer Hoverboard-Mainboard starten
-  initStmSerial(cfg.stmBaud);
-
-  // Reines WIFI_AP verhindert Kanal-Hopping-Freezes, wenn kein Router genutzt wird
-  if (strlen(cfg.staSsid) > 0) {
-    WiFi.mode(WIFI_AP_STA);
-    WiFi.softAP(cfg.apSsid, cfg.apPass, 6);
-    WiFi.begin(cfg.staSsid, cfg.staPass);
-    staConnecting = true;
-  } else {
-    WiFi.mode(WIFI_AP);
-    WiFi.softAP(cfg.apSsid, cfg.apPass, 6);
-  }
-
-  server.on("/", []() { server.send_P(200, "text/html", INDEX_HTML); });
-  server.on("/favicon.ico", []() { server.send(204); });   // Browser-Anfrage still beantworten
-  httpUpdater.setup(&server, "/update", "admin", cfg.apPass);   // OTA-Update per Browser
-  server.begin();
-
-  webSocket.begin();
-  webSocket.onEvent(onWsEvent);
-
-  klog("Boot OK  Reset: %s", ESP.getResetReason().c_str());
-  klog("Heap %u  Gesamt %.1f km", ESP.getFreeHeap(), ext.totalKm);
-}
-
-void loop() {
-  static uint32_t lastCtrlMs    = 0;
-  static uint32_t lastFastTelMs = 0;
-  static uint32_t lastDbgTelMs  = 0;
-  static uint32_t lastCrsfTx    = 0;
-  static uint32_t lastBpsMs     = 0;
-  static uint32_t lastBytes     = 0;
-
-  pollCrsfUart();
-  pollStmUart();
-  server.handleClient();
-  webSocket.loop();
+// Everything that must keep running at a steady rate, also while a big page is being sent.
+static void runControlTasks() {
+  static uint32_t lastCtrlMs = 0;
+  static uint32_t lastCrsfTx = 0;
+  static uint32_t lastBpsMs  = 0;
+  static uint32_t lastBytes  = 0;
 
   uint32_t now = millis();
-
-  // STA-Scan nach 10s abbrechen, falls Router ausser Reichweite -> SoftAP bleibt 100% stabil
-  if (staConnecting && now > 10000) {
-    if (WiFi.status() != WL_CONNECTED) {
-      WiFi.disconnect(false);
-      WiFi.mode(WIFI_AP);
-      klog("Router nicht erreichbar - nur AP");
-    } else {
-      klog("Router verbunden");
-    }
-    staConnecting = false;
-  }
 
   if (now - lastBpsMs >= 1000) {
     state.stmBytesPerSec = state.stmBytesTotal - lastBytes;
@@ -3247,8 +3109,18 @@ void loop() {
   }
 
   if (now - lastCtrlMs >= cfg.txIntervalMs) {
-    float dt = (now - lastCtrlMs) / 1000.0f;
+    uint32_t gap = now - lastCtrlMs;
+    bool stalled = (lastCtrlMs != 0) && (gap > 150);
+    float dt = (gap > 200) ? 0.2f : (gap / 1000.0f);
     lastCtrlMs = now;
+    if (stalled) {
+      // The loop was blocked (WiFi, flash, ...): never continue with an old ramp value.
+      state.outSpeed    = 0;
+      state.targetSpeed = 0;
+      stallCount++;
+      if (gap > maxStallMs) maxStallMs = gap;
+      klog("Loop stall %lu ms - output reset", (unsigned long)gap);
+    }
     updateControlAndFailsafe(dt);
     if (!receivingFrame && (now - lastStmByteMs) >= 4 && (now - lastStmTxMs) >= cfg.txIntervalMs) {
       sendStmCommand(state.outSteer, state.outSpeed);
@@ -3260,19 +3132,133 @@ void loop() {
     sendCrsfBatteryTelemetry();
   }
 
-  // 33 Hz Fast-Telemetrie fuer fluessige 60-FPS-Balken
+  applyAuxOutputs();
+  updateStatusLed();
+}
+
+// Sends the web page in small chunks and keeps the control loop and both UARTs alive in between.
+static void servePage() {
+  const size_t total = sizeof(INDEX_HTML) - 1;
+  server.setContentLength(total);
+  server.send(200, "text/html", "");
+  const uint32_t startMs = millis();
+  size_t pos = 0;
+  while (pos < total) {
+    size_t n = total - pos;
+    if (n > 1024) n = 1024;
+    server.sendContent_P(INDEX_HTML + pos, n);
+    pos += n;
+    pollCrsfUart();
+    pollStmUart();
+    webSocket.loop();
+    runControlTasks();
+    yield();
+    if (!server.client().connected() || (millis() - startMs) > 15000UL) break;
+  }
+}
+
+void setup() {
+  // Hold the line to the hoverboard in UART idle (HIGH) as early as possible
+  pinMode(PIN_STM_TX, OUTPUT);
+  digitalWrite(PIN_STM_TX, HIGH);
+
+  pinMode(PIN_LED, OUTPUT);
+  digitalWrite(PIN_LED, HIGH);
+
+  // Aux outputs in a safe (inactive) state right away, inversion is applied after loadConfig()
+  pinMode(PIN_AUX1, OUTPUT);
+  pinMode(PIN_AUX2, OUTPUT);
+  digitalWrite(PIN_AUX1, LOW);
+  digitalWrite(PIN_AUX2, LOW);
+
+  WiFi.persistent(false);              // do not write WiFi data to flash on every boot
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
+
+  if (!LittleFS.begin()) {             // damaged/empty file system -> format once
+    LittleFS.format();
+    LittleFS.begin();
+  }
+  loadConfig();
+  state.detectedCrcMode = (cfg.protoMode == PROTO_ROBO) ? 5 : 1;
+  digitalWrite(PIN_AUX1, ext.aux1Inv ? HIGH : LOW);
+  digitalWrite(PIN_AUX2, ext.aux2Inv ? HIGH : LOW);
+
+  // Hardware UART0 RX on D7 (GPIO13) with 512 B FIFO against CRSF drops
+  Serial.setRxBufferSize(512);
+  Serial.begin(CRSF_BAUD);
+  Serial.swap();
+  pinMode(15, INPUT);
+
+  // Hardware UART1 TX on D4 (GPIO2) for CRSF battery telemetry to the ER6
+  Serial1.begin(CRSF_BAUD);
+
+  // SoftwareSerial for the hoverboard mainboard
+  initStmSerial(cfg.stmBaud);
+
+  // Pure WIFI_AP avoids channel-hopping freezes when no router is used
+  if (strlen(cfg.staSsid) > 0) {
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.softAP(cfg.apSsid, cfg.apPass, 6);
+    WiFi.begin(cfg.staSsid, cfg.staPass);
+    staConnecting = true;
+  } else {
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(cfg.apSsid, cfg.apPass, 6);
+  }
+
+  server.on("/", servePage);
+  server.on("/favicon.ico", []() { server.send(204); });   // answer the browser request quietly
+  httpUpdater.setup(&server, "/update", "admin", cfg.apPass);   // OTA update via browser
+  server.begin();
+
+  webSocket.begin();
+  webSocket.onEvent(onWsEvent);
+
+  klog("Boot OK  Reset: %s", ESP.getResetReason().c_str());
+  const rst_info *ri = ESP.getResetInfoPtr();
+  if (ri && ri->reason >= 1 && ri->reason <= 3) {
+    klog("CRASH: exccause=%u epc1=0x%08X vaddr=0x%08X", (unsigned)ri->exccause, (unsigned)ri->epc1, (unsigned)ri->excvaddr);
+  }
+  klog("Heap %u  Odometer %.1f km", ESP.getFreeHeap(), ext.totalKm);
+}
+
+void loop() {
+  static uint32_t lastFastTelMs = 0;
+  static uint32_t lastDbgTelMs  = 0;
+
+  pollCrsfUart();
+  pollStmUart();
+  server.handleClient();
+  webSocket.loop();
+
+  uint32_t now = millis();
+
+  // Give up the STA scan after 10 s if the router is out of range -> SoftAP stays 100% stable
+  if (staConnecting && now > 10000) {
+    if (WiFi.status() != WL_CONNECTED) {
+      WiFi.disconnect(false);
+      WiFi.mode(WIFI_AP);
+      klog("Router not reachable - AP only");
+    } else {
+      klog("Router connected");
+    }
+    staConnecting = false;
+  }
+
+  runControlTasks();
+
+  // 33 Hz fast telemetry for smooth bars
   if (now - lastFastTelMs >= 30) {
     lastFastTelMs = now;
     broadcastFastTelemetry();
   }
 
-  // 5 Hz Debug/RC-Map Daten nur bei offenem Tab
+  // 5 Hz debug / channel data, only while the matching tab is open
   if (now - lastDbgTelMs >= 200) {
     lastDbgTelMs = now;
     broadcastDebugTelemetry();
   }
 
-  applyAuxOutputs();
+  flushOutput(false);
   handleConfigSave(now);
-  updateStatusLed();
 }
