@@ -16,7 +16,19 @@
 #include <LittleFS.h>
 
 // ============================================================================
-// KART OS v4.2
+// KART OS v4.3
+// ============================================================================
+// v4.3 (Sicherheit / Stabilitaet):
+//  - WebSocket- und HTTP-Senden blockieren die Steuerschleife nie mehr
+//    (vorher bis zu 5 s Haenger bei schlechtem Handy-WLAN -> Board fuhr mit altem Wert weiter)
+//  - CRSF: strenge Frame-Laengen + Glitch-Filter (Kanalsprung muss von 2. Frame bestaetigt werden)
+//  - Board-TX bei hoher Baudrate ohne Interrupts (keine verfaelschten Bits durch WLAN-Interrupts)
+//  - Entschaerfen = sofort Ausgabe 0 (keine Bremsrampe mit Restgas)
+//  - Web-Steuerung nur vom Client, der scharf geschaltet hat; Trennung = sofort aus
+//  - UART-/OTA-Aenderungen im ARMED-Zustand gesperrt
+//  - WLAN: Sendeleistung einstellbar (weniger Brownouts), Kanal waehlbar, tote
+//    WebSocket-Verbindungen werden per Ping erkannt, Router-Verlust -> reiner AP (kein Kanal-Hopping)
+//  - EFeru-Boardtemperatur korrekt (immer x10), CRC-Autodetect erst nach 3 Treffern
 // ============================================================================
 // BOOT-SICHERE PIN-DEFINITIONEN (ESP8266 NodeMCU v3 / Wemos D1 Mini)
 // Hardware UART0 (nach Serial.swap()):
@@ -47,12 +59,15 @@
 #define TERM_LEN   120
 #define MAX_DRIVE_VAL 10000   // Obergrenze fuer Gas/Lenkung-Endwerte (int16-sicher)
 
+#define CH_GLITCH_US   250    // CRSF-Kanalsprung groesser als das ...
+#define CH_CONFIRM_US  120    // ... wird erst uebernommen, wenn der naechste Frame ihn bestaetigt
+#define WS_RESERVE     48     // TCP-Puffer, der fuer Ping/Pong/Close frei bleiben muss
+
 SoftwareSerial stmSerial;
 ESP8266WebServer server(80);
 #if ENABLE_OTA
 ESP8266HTTPUpdateServer httpUpdater;
 #endif
-WebSocketsServer webSocket(81);
 
 // ============================================================================
 // PROTOKOLL-STRUKTUREN (ROBODURDEN GEN2 22B/9B & EFERU FOC 18B/8B)
@@ -136,6 +151,43 @@ struct DecodedFrame {
   float    amp;
   float    tempC;
 };
+
+// ============================================================================
+// WEBSOCKET-SERVER (nicht blockierend)
+// Steht absichtlich HINTER den Typen oben: die Arduino-IDE setzt ihre automatisch
+// erzeugten Prototypen vor die erste Funktion der Datei.
+// ============================================================================
+// WebSocket-Server, der vor dem Senden prueft, ob der TCP-Puffer des Clients Platz hat.
+// Die Bibliothek wartet sonst bis zu 5 s (WEBSOCKETS_TCP_TIMEOUT), wenn ein Handy nicht
+// schnell genug quittiert - in der Zeit lief frueher weder die Steuerung noch der Not-Aus.
+class KartWsServer : public WebSocketsServer {
+ public:
+  explicit KartWsServer(uint16_t port) : WebSocketsServer(port) {}
+  // 0 = kein Client in diesem Slot, 1 = verbunden aber Puffer voll, 2 = bereit
+  uint8_t sendState(uint8_t num, size_t len) {
+    if (num >= WEBSOCKETS_SERVER_CLIENT_MAX) return 0;
+    WSclient_t &c = _clients[num];
+    if (c.status != WSC_CONNECTED || c.tcp == nullptr || !c.tcp->connected()) return 0;
+    int room = c.tcp->availableForWrite();
+    return (room >= (int)(len + WS_RESERVE)) ? 2 : 1;
+  }
+};
+KartWsServer webSocket(81);
+
+static uint32_t wsDrops = 0;   // verworfene Telemetrie-Frames (Handy zu langsam)
+
+// Sendet an einen Client (num >= 0) oder an alle (num < 0) - aber nur dorthin, wo Platz ist.
+// Rueckgabe: true, wenn mindestens ein verbundener Client nicht bedient werden konnte.
+static bool wsSend(int8_t num, const char *buf, size_t len) {
+  bool dropped = false;
+  for (uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++) {
+    if (num >= 0 && i != (uint8_t)num) continue;
+    uint8_t s = webSocket.sendState(i, len);
+    if (s == 2)      webSocket.sendTXT(i, (const uint8_t *)buf, len);
+    else if (s == 1) { dropped = true; wsDrops++; }
+  }
+  return dropped;
+}
 
 #define MAX_RX_FRAME_LEN 22
 
@@ -344,8 +396,8 @@ struct ExtConfig {
   bool     aux1AutoArm  = false; // Licht automatisch an, solange ARMED
   bool     aux1Inv      = false; // true = aktiv LOW
   bool     aux2Inv      = false;
-  uint8_t  pad0         = 0;
-  uint8_t  pad1         = 0;
+  uint8_t  wifiTxDbm    = 15;    // WLAN-Sendeleistung (dBm). Weniger = kleinere Stromspitzen (Brownout!)
+  uint8_t  apChannel    = 6;     // Kanal des eigenen Netzes (1..13)
 
   uint16_t batWarnCv    = 3300;  // Centivolt: darunter Schonmodus
   uint16_t batCutCv     = 3150;  // Centivolt: darunter E06
@@ -386,6 +438,7 @@ struct RuntimeState {
   bool     webArmed        = false;
   bool     webTimedOut     = false; // Heartbeat-Abriss im Web-Modus (E03, bis Neu-Arm)
   bool     webLock         = false; // nach Kill/Auto-Disarm erst nach aktivem Entschaerfen wieder moeglich
+  int8_t   webOwner        = -1;    // WS-Client, der scharf geschaltet hat (nur der darf fahren)
   int16_t  webThrRaw       = 0;
   int16_t  webSteerRaw     = 0;
   uint32_t lastWebCmdMs    = 0;
@@ -474,8 +527,10 @@ static void resetUartStats() {
 void initStmSerial(uint32_t baud) {
   stmSerial.end();
   stmSerial.begin(baud, SWSERIAL_8N1, PIN_STM_RX, PIN_STM_TX, false, 256, 512);
-  // WICHTIG: enableIntTx(true) verhindert 4.7ms cli()-Freezes fuer CRSF & WiFi!
-  stmSerial.enableIntTx(true);
+  // Bei 115200 Baud ist ein Bit nur 8.7 us lang - ein WLAN-Interrupt mitten im Byte
+  // verfaelscht es. Ein 8-Byte-Frame dauert ohne Interrupts nur ~0.7 ms -> unkritisch.
+  // Bei langsamen Baudraten (RoboDurden 19200: ~4.7 ms) bleiben Interrupts an.
+  stmSerial.enableIntTx(baud < 57600);
   rxIdx          = 0;
   receivingFrame = false;
   prevByte       = 0;
@@ -503,9 +558,9 @@ static uint32_t backlogSeq = 0, backlogEnd = 0;
 // Main-loop stall statistics (see runControlTasks)
 static uint32_t stallCount = 0, maxStallMs = 0;
 // WebSocket send timing (a blocking send freezes the whole loop)
-static uint32_t telemSlow = 0, telemSlowMaxMs = 0, minHeap = 0xFFFFFFFFUL;
-static uint32_t fastIntervalMs = 60;
-static uint32_t lastSlowMs = 0;
+static uint32_t minHeap = 0xFFFFFFFFUL;
+#define FAST_TEL_MS 60
+static uint32_t fastIntervalMs = FAST_TEL_MS;
 
 // Escape " and \ for JSON strings
 static void jsonEscape(const char *src, char *dst, size_t dstLen) {
@@ -519,16 +574,18 @@ static void jsonEscape(const char *src, char *dst, size_t dstLen) {
 }
 
 // client < 0 = broadcast. Buffers are static: the ESP8266 only has ~4 KB of stack.
-static void wsSendLine(int8_t client, const char *type, const char *line) {
+// Returns false only if a single target client is connected but its TCP buffer is full
+// (the caller then retries later). Broadcast lines are skipped for busy clients.
+static bool wsSendLine(int8_t client, const char *type, const char *line) {
   static char esc[TERM_LEN * 2 + 4];
   static char buf[TERM_LEN * 2 + 40];
   jsonEscape(line, esc, sizeof(esc));
-  snprintf(buf, sizeof(buf), "{\"type\":\"%s\",\"t\":\"%s\"}", type, esc);
-  if (client < 0) {
-    if (webSocket.connectedClients() > 0 && ESP.getFreeHeap() > 8000) webSocket.broadcastTXT(buf);
-  } else {
-    webSocket.sendTXT((uint8_t)client, buf);
-  }
+  int n = snprintf(buf, sizeof(buf), "{\"type\":\"%s\",\"t\":\"%s\"}", type, esc);
+  if (n < 0) return true;
+  if ((size_t)n >= sizeof(buf)) n = sizeof(buf) - 1;
+  if (client >= 0 && webSocket.sendState((uint8_t)client, n) == 1) return false;
+  wsSend(client, buf, n);
+  return true;
 }
 
 // klog only writes into the ring buffer - sending happens later in flushOutput()
@@ -579,10 +636,11 @@ static void flushOutput(bool force) {
   uint8_t budget = force ? 60 : 1;
   while (budget--) {
     if (termQTail != termQHead) {
-      wsSendLine(termQClient[termQTail], "term", termQ[termQTail]);
+      if (!wsSendLine(termQClient[termQTail], "term", termQ[termQTail])) break;   // client busy -> later
       termQTail = (uint8_t)((termQTail + 1) % TERMQ_N);
     } else if (backlogClient >= 0 && backlogSeq < backlogEnd) {
-      if (backlogSeq + LOG_LINES >= logSeq) wsSendLine(backlogClient, "log", logBuf[backlogSeq % LOG_LINES]);
+      if (backlogSeq + LOG_LINES >= logSeq &&
+          !wsSendLine(backlogClient, "log", logBuf[backlogSeq % LOG_LINES])) break;
       backlogSeq++;
       if (backlogSeq >= backlogEnd) backlogClient = -1;
     } else if (logSentSeq < logSeq) {
@@ -613,10 +671,16 @@ uint8_t crsfCrc8(const uint8_t *ptr, uint8_t len) {
 // ============================================================================
 // CRSF EMPFANG & BATTERIE-TELEMETRIE SENDEN
 // ============================================================================
+static uint16_t rcRawPrev[16];   // letzter Roh-Frame (fuer den Glitch-Filter)
+
 void parseCrsfChannels(const uint8_t *p) {
   uint32_t bitBuf = 0;
   uint8_t  bitsInBuf = 0;
   uint8_t  byteIdx = 0;
+  // Nach einer Pause (Link neu) werden die Werte direkt uebernommen, sonst gefiltert.
+  // Ein einzelner kaputter Frame, der zufaellig die CRC8 besteht, kann so keinen
+  // Gas-Sprung ausloesen: ein grosser Sprung muss vom naechsten Frame bestaetigt werden.
+  bool fresh = (linkStats.lastChanMs == 0) || ((millis() - linkStats.lastChanMs) > RC_CHAN_TIMEOUT_MS);
 
   for (uint8_t ch = 0; ch < 16; ch++) {
     while (bitsInBuf < 11) {
@@ -630,7 +694,12 @@ void parseCrsfChannels(const uint8_t *p) {
     int32_t us = (((int32_t)ticks - 992) * 5) / 8 + 1500;
     if (us < 850) us = 850;
     if (us > 2150) us = 2150;
-    rcChannels[ch] = (uint16_t)us;
+    int32_t dAcc  = us - (int32_t)rcChannels[ch];
+    int32_t dPrev = us - (int32_t)rcRawPrev[ch];
+    if (fresh || abs(dAcc) <= CH_GLITCH_US || abs(dPrev) <= CH_CONFIRM_US) {
+      rcChannels[ch] = (uint16_t)us;
+    }
+    rcRawPrev[ch] = (uint16_t)us;
   }
   linkStats.lastChanMs = millis();
   linkStats.chanFrames++;
@@ -672,9 +741,10 @@ static void crsfProcessBuffer() {
 
     if (crsfCrc8(&crsfBuf[2], len - 1) == crsfBuf[total - 1]) {
       uint8_t type = crsfBuf[2];
-      if (type == CRSF_FRAMETYPE_RC_CHANNELS && len >= 24) {
+      // Exakte Laengen: RC = 1 Typ + 22 Daten + 1 CRC = 24, Link-Stats = 1 + 10 + 1 = 12
+      if (type == CRSF_FRAMETYPE_RC_CHANNELS && len == 24) {
         parseCrsfChannels(&crsfBuf[3]);
-      } else if (type == CRSF_FRAMETYPE_LINK_STATS && len >= 12) {
+      } else if (type == CRSF_FRAMETYPE_LINK_STATS && len == 12) {
         parseCrsfLinkStats(&crsfBuf[3]);
       }
       crsfDrop(total);
@@ -686,7 +756,7 @@ static void crsfProcessBuffer() {
 }
 
 void pollCrsfUart() {
-  uint8_t maxRead = 64;
+  uint16_t maxRead = 256;   // ELRS 500 Hz = ~13 kB/s: alles abholen, sonst laeuft der Puffer voll
   while (Serial.available() && maxRead--) {
     if (crsfIdx >= sizeof(crsfBuf)) crsfIdx = 0; // Sicherheitsnetz
     crsfBuf[crsfIdx++] = (uint8_t)Serial.read();
@@ -794,7 +864,9 @@ static void decodeFrame(const uint8_t *buf, DecodedFrame &o) {
     o.spdL     = f.speedL_meas;
     o.spdR     = f.speedR_meas;
     o.amp      = 0.0f;
-    o.tempC    = (f.boardTemp > 120) ? (f.boardTemp / 10.0f) : (float)f.boardTemp;
+    // EFeru sendet die Boardtemperatur immer in 0.1 degC. Die alte Heuristik (">120 -> /10")
+    // machte aus 11.5 degC (=115) im Winter 115 degC -> falscher Fehler E07.
+    o.tempC    = f.boardTemp / 10.0f;
   }
 }
 
@@ -813,16 +885,24 @@ static bool verifyStmChecksum(uint8_t len, uint16_t rxCrc) {
     state.lastCalcCrc = c;
     if (c == rxCrc) return true;
   }
+  // Ein neuer Modus wird erst nach 3 aufeinanderfolgenden Treffern uebernommen - sonst
+  // koennte ein einzelner kaputter Frame zufaellig zu einem schwachen Verfahren (XOR/SUM)
+  // passen, und danach wuerden alle Befehle mit falscher Pruefsumme gesendet.
+  static uint8_t candMode = 0, candHits = 0;
   for (uint8_t m = 1; m < CRC_MODE_COUNT; m++) {
     uint16_t c = computeFrameChecksum(m, rxBuf, len);
     if (m == defaultMode) state.lastCalcCrc = c;
     if (c == rxCrc) {
+      state.lastCalcCrc = c;
+      if (m != candMode) { candMode = m; candHits = 0; }
+      if (++candHits < 3) return false;
+      candHits = 0;
       state.detectedCrcMode = m;
-      state.lastCalcCrc     = c;
       klog("CRC detected: %s", CRC_MODE_NAMES[m]);
       return true;
     }
   }
+  candHits = 0;
   return false;
 }
 
@@ -896,7 +976,7 @@ void pollStmUart() {
     prevByte       = 0;
   }
 
-  uint8_t maxRead = 48;
+  uint8_t maxRead = 96;
   while (stmSerial.available() && maxRead--) {
     uint8_t b = stmSerial.read();
     lastStmByteMs = millis();
@@ -1184,7 +1264,11 @@ void updateControlAndFailsafe(float dtSec) {
   int16_t stepUp   = prof.rampStep;
   int16_t stepDown = pe.rampDown;
 
-  if (state.outSpeed < state.targetSpeed) {
+  if (!isArmed()) {
+    // Entschaerft (Schalter, Link-Verlust, Timeout, Kill, Auto-Disarm): sofort 0.
+    // Frueher lief hier die Brems-Rampe weiter -> im TRQ_MODE noch ~0.2 s Restdrehmoment.
+    state.outSpeed = 0;
+  } else if (state.outSpeed < state.targetSpeed) {
     int16_t step = (state.outSpeed < 0) ? stepDown : stepUp;
     state.outSpeed = min((int16_t)(state.outSpeed + step), state.targetSpeed);
   } else if (state.outSpeed > state.targetSpeed) {
@@ -1367,6 +1451,10 @@ static void sanitizeExt() {
   ext.batCutCv      = constrain(ext.batCutCv,  (uint16_t)2500, (uint16_t)4300);
   ext.steerTrimUs   = constrain(ext.steerTrimUs, (int16_t)-150, (int16_t)150);
   if (!(ext.totalKm >= 0.0f && ext.totalKm < 1000000.0f)) ext.totalKm = 0.0f;
+  // alte /ext.bin hat hier 0 (frueher Fuellbytes) -> Standardwerte
+  if (ext.wifiTxDbm == 0) ext.wifiTxDbm = 15;
+  ext.wifiTxDbm = constrain(ext.wifiTxDbm, (uint8_t)5, (uint8_t)20);
+  if (ext.apChannel < 1 || ext.apChannel > 13) ext.apChannel = 6;
 }
 
 void loadConfig() {
@@ -1417,6 +1505,7 @@ static void setControlSource(uint8_t s) {
 
 static void applyProtocol(int pm) {
   if (pm < 0 || pm > 1 || pm == cfg.protoMode) return;
+  if (isArmed()) { klog("Protocol change rejected: ARMED"); return; }
   cfg.protoMode         = (uint8_t)pm;
   state.detectedCrcMode = (pm == PROTO_ROBO) ? 5 : 1;
   resetUartStats();
@@ -1427,6 +1516,7 @@ static void applyProtocol(int pm) {
 static void applyBaud(uint32_t b) {
   b = constrain(b, 9600UL, 250000UL);
   if (b == cfg.stmBaud) return;
+  if (isArmed()) { klog("Baud change rejected: ARMED"); return; }
   cfg.stmBaud = b;
   initStmSerial(cfg.stmBaud);
   resetUartStats();
@@ -1466,7 +1556,9 @@ static const ParamDef PARAMS[] = {
   {"idle",     &ext.idleDisarmMin,    PT_U8,       0,   60},
   {"aux1auto", &ext.aux1AutoArm,      PT_U8,       0,   1},
   {"aux1inv",  &ext.aux1Inv,          PT_U8,       0,   1},
-  {"aux2inv",  &ext.aux2Inv,          PT_U8,       0,   1}
+  {"aux2inv",  &ext.aux2Inv,          PT_U8,       0,   1},
+  {"txpow",    &ext.wifiTxDbm,        PT_U8,       5,   20},
+  {"apch",     &ext.apChannel,        PT_U8,       1,   13}
 };
 
 static void paramAccess(void *ptr, uint8_t t, long mn, long mx, const char *key, const char *val) {
@@ -1555,6 +1647,7 @@ static void termHelp() {
   tprintf("  crashlog [clear]");
   tprintf("Keys: wheel vcal dead steerred trim tx crc baud proto");
   tprintf("  limitmin batwarn batcut batlimp idle aux1auto aux1inv aux2inv");
+  tprintf("  txpow (Wi-Fi dBm 5-20, live)  apch (1-13, reboot)");
   tprintf("  ssid pass apssid appass (reboot needed)");
   tprintf("  p1..p3 .spd .str .spd0 .str0 .expo .sexpo .ramp .rampd .rev");
 }
@@ -1604,8 +1697,12 @@ static void termSet(const char *key, const char *val) {
     if (strlen(val) < 8) { tprintf("Error: min. 8 characters"); return; }
     strlcpy(cfg.apPass, val, sizeof(cfg.apPass)); markConfigDirty(); tprintf("appass set - reboot needed"); return;
   }
+  if (!strcmp(key, "crc") && isArmed()) { tprintf("Error: ARMED - disarm first"); return; }
   if (handleProfileKey(key, val)) return;
-  if (handleParam(key, val)) return;
+  if (handleParam(key, val)) {
+    if (!strcmp(key, "txpow")) WiFi.setOutputPower((float)ext.wifiTxDbm);
+    return;
+  }
   tprintf("Unknown key: %s (help)", key);
 }
 
@@ -1691,9 +1788,10 @@ static void execCommand(uint8_t num, const char *line) {
             (unsigned long)(millis() / 1000UL));
     tprintf("Reset: %s  Loop stalls: %lu (max %lu ms)", ESP.getResetReason().c_str(),
             (unsigned long)stallCount, (unsigned long)maxStallMs);
-    tprintf("WS slow: %lu (max %lu ms, interval %lu ms)  Min heap %u  Min stack %u",
-            (unsigned long)telemSlow, (unsigned long)telemSlowMaxMs, (unsigned long)fastIntervalMs,
+    tprintf("WS dropped frames: %lu (interval %lu ms)  Min heap %u  Min stack %u",
+            (unsigned long)wsDrops, (unsigned long)fastIntervalMs,
             (unsigned)minHeap, (unsigned)ESP.getFreeContStack());
+    tprintf("Wi-Fi: %u dBm, channel %u, %u client(s)", ext.wifiTxDbm, WiFi.channel(), WiFi.softAPgetStationNum());
     {
       const rst_info *ri = ESP.getResetInfoPtr();
       if (ri && ri->reason >= 1 && ri->reason <= 3) {
@@ -1910,10 +2008,11 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   .ch-item { background: var(--bg); border: 1px solid var(--border); border-radius: 3px; padding: 5px 7px; }
   .ch-top { display: flex; justify-content: space-between; font: 11px var(--mono); margin-bottom: 3px; }
   .ch-bar { height: 5px; border-radius: 2px; background: var(--border); overflow: hidden; }
-  .ch-bar div { height: 100%; width: 100%; background: var(--ok); transform-origin: left center; transform: scaleX(0.5); will-change: transform; }
+  .ch-bar div { height: 100%; width: 100%; background: var(--ok); transform-origin: left center; transform: scaleX(0.5); }
 
   canvas.plot { width: 100%; height: 96px; display: block; border-radius: 3px; background: var(--bg); border: 1px solid var(--border); }
   canvas.plot.tall { height: 130px; }
+  .graph-label { display: flex; justify-content: space-between; font: 700 10px var(--mono); letter-spacing: 0.06em; color: var(--muted); margin: 10px 0 4px; }
   .legend { display: flex; gap: 12px; font: 10px var(--mono); color: var(--muted); margin-top: 6px; }
   .legend i { display: inline-block; width: 10px; height: 3px; margin-right: 4px; vertical-align: middle; }
 
@@ -1937,7 +2036,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <body>
 
 <header>
-  <div class="brand">KART<span>OS</span> // v4.2</div>
+  <div class="brand">KART<span>OS</span> // v4.3</div>
   <div class="badges">
     <span id="bWs" class="badge">WS: --</span>
     <span id="bRc" class="badge">ELRS: --</span>
@@ -2141,17 +2240,25 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         <button id="pt1" class="seg-btn" onclick="selectProfEdit(1)">P2 NORMAL</button>
         <button id="pt2" class="seg-btn" onclick="selectProfEdit(2)">P3 MAX</button>
       </div>
-      <div class="row"><span>Throttle: start value</span><input type="number" id="pSpd0" min="0" max="10000" style="width:90px;" oninput="drawCurve()"></div>
-      <div class="row"><span>Throttle: end value (maximum)</span><input type="number" id="pSpd" min="50" max="10000" style="width:90px;" oninput="drawCurve()"></div>
-      <div class="row"><span>Steering: start value</span><input type="number" id="pStr0" min="0" max="10000" style="width:90px;"></div>
-      <div class="row"><span>Steering: end value</span><input type="number" id="pStr" min="50" max="10000" style="width:90px;"></div>
-      <div class="row"><span>Throttle expo (%)</span><input type="number" id="pTe" min="0" max="80" style="width:90px;" oninput="drawCurve()"></div>
-      <div class="row"><span>Steering expo (%)</span><input type="number" id="pSe" min="0" max="80" style="width:90px;"></div>
+      <div class="row"><span>Throttle: start value</span><input type="number" id="pSpd0" min="0" max="10000" style="width:90px;" oninput="drawCurves()"></div>
+      <div class="row"><span>Throttle: end value (maximum)</span><input type="number" id="pSpd" min="50" max="10000" style="width:90px;" oninput="drawCurves()"></div>
+      <div class="row"><span>Steering: start value</span><input type="number" id="pStr0" min="0" max="10000" style="width:90px;" oninput="drawCurves()"></div>
+      <div class="row"><span>Steering: end value</span><input type="number" id="pStr" min="50" max="10000" style="width:90px;" oninput="drawCurves()"></div>
+      <div class="row"><span>Throttle expo (%)</span><input type="number" id="pTe" min="0" max="80" style="width:90px;" oninput="drawCurves()"></div>
+      <div class="row"><span>Steering expo (%)</span><input type="number" id="pSe" min="0" max="80" style="width:90px;" oninput="drawCurves()"></div>
       <div class="row"><span>Acceleration (step per cycle)</span><input type="number" id="pRu" min="2" max="2000" style="width:90px;"></div>
       <div class="row"><span>Deceleration (step per cycle)</span><input type="number" id="pRd" min="2" max="4000" style="width:90px;"></div>
-      <div class="row"><span>Reverse max (% of end value)</span><input type="number" id="pRv" min="10" max="100" style="width:90px;" oninput="drawCurve()"></div>
-      <div class="hint">The start value is the minimum output as soon as the throttle leaves the deadzone. It helps when the motor only spins up from a certain value. The curve shows throttle position → output. Values above 1000 are possible, but only useful if your board accepts them.</div>
+      <div class="row"><span>Reverse max (% of end value)</span><input type="number" id="pRv" min="10" max="100" style="width:90px;" oninput="drawCurves()"></div>
+      <div class="hint">The start value is the minimum output as soon as the stick leaves the deadzone. It helps when the motor only spins up from a certain value. The curves show stick position → output; the white line is the live output (only when the edited profile is active). Values above 1000 are possible, but only useful if your board accepts them.</div>
+      <div class="graph-label"><span>THROTTLE</span><span id="liveThr">--</span></div>
       <canvas id="curve" class="plot tall"></canvas>
+      <div class="graph-label"><span>STEERING</span><span id="liveStr">--</span></div>
+      <canvas id="curveStr" class="plot tall"></canvas>
+      <div class="legend">
+        <span><i style="background:#38bdf8"></i>STANDSTILL</span>
+        <span><i style="background:#38bdf8;opacity:.4"></i>FULL THROTTLE (<span id="lgRed">-0</span>%)</span>
+        <span><i style="background:#fff;opacity:.6"></i>LIVE</span>
+      </div>
       <div style="margin-top:10px;display:flex;justify-content:flex-end;">
         <button class="btn primary" onclick="saveProf()">SAVE PROFILE</button>
       </div>
@@ -2161,7 +2268,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       <div class="card-head"><span>VEHICLE &amp; SENSORS</span></div>
       <div class="row"><span>Wheel diameter (mm) [267=10.5", 318=13"]</span><input type="number" id="tWheel" min="100" max="600" style="width:90px;"></div>
       <div class="row"><span>Voltage calibration (factor)</span><input type="number" id="tVcal" step="0.01" min="0.80" max="1.20" style="width:90px;"></div>
-      <div class="row"><span>Reduce steering at full throttle (%)</span><input type="number" id="tStrRed" min="0" max="80" style="width:90px;"></div>
+      <div class="row"><span>Reduce steering at full throttle (%)</span><input type="number" id="tStrRed" min="0" max="80" style="width:90px;" oninput="drawCurves()"></div>
       <div class="row"><span>Steering trim, remote (µs)</span><input type="number" id="tTrim" min="-150" max="150" style="width:90px;"></div>
     </div>
 
@@ -2266,6 +2373,8 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       <div class="row"><span>Router password</span><input type="password" id="wPass" maxlength="31"></div>
       <div class="row"><span>Own network: name</span><input type="text" id="aSsid" maxlength="23"></div>
       <div class="row"><span>Own network: password (min. 8 chars, empty = unchanged)</span><input type="password" id="aPass" maxlength="23"></div>
+      <div class="row"><span>Own network: channel (1–13, reboot)</span><input type="number" id="aCh" min="1" max="13" style="width:80px;"></div>
+      <div class="row"><span>Transmit power dBm (5–20, lower = fewer brownouts)</span><input type="number" id="aDbm" min="5" max="20" style="width:80px;"></div>
       <div style="margin-top:10px;display:flex;justify-content:space-between;gap:8px;">
         <button class="btn danger" onclick="sendAction('reboot')">REBOOT ESP</button>
         <div style="display:flex;gap:8px;">
@@ -2335,13 +2444,15 @@ let targetSpdKmh = 0, dispSpdKmh = 0;
 let lastRenderSpd = null, lastRenderStr = null, lastRenderKmh = null;
 let barScaleSpd = 1000, barScaleStr = 1000;
 
-let lastSpd = 0, lastPow = 0, lastAux1 = 0;
+let lastSpd = 0, lastPow = 0;
 let lastFastAt = 0;
+let proto = -1, curTab = 'drive';
 const chS = [], chW = [];
 const CH_N = 240;
 
 let profData = [[320,350,0,0,35,30,18,36,100],[680,550,0,0,25,25,32,64,100],[1000,750,0,0,15,20,55,110,100]];
 let editIdx = 1, profInit = false, activeProfNow = 1;
+let liveSpd = 0, liveStr = 0;
 const cmdHist = []; let histPos = 0;
 
 function send(msg) {
@@ -2383,11 +2494,18 @@ function initUi() {
   setInterval(() => {
     if (ws && ws.readyState === 1 && lastFastAt && Date.now() - lastFastAt > 1500) setBadge('bWs', 'WS: NO DATA', 'warn');
   }, 500);
-  requestAnimationFrame(renderLoop60Fps);
+  kick();
 
+  // Safety: tab hidden or window loses focus (call, notification, app switch) -> disarm
   document.addEventListener('visibilitychange', () => { if (document.hidden && webArmed) disarmWeb(); });
-  window.addEventListener('resize', () => { drawChart(); drawCurve(); });
+  window.addEventListener('blur', () => { if (webArmed) disarmWeb(); });
+  window.addEventListener('resize', () => { drawChart(); drawCurves(); });
 }
+
+// The animation loop only runs while something is still moving (saves CPU/battery;
+// before it ran 60x per second all the time).
+let rafOn = false;
+function kick() { if (!rafOn) { rafOn = true; requestAnimationFrame(renderLoop60Fps); } }
 
 function renderLoop60Fps() {
   dispOutSpd += (targetOutSpd - dispOutSpd) * 0.45;
@@ -2412,6 +2530,10 @@ function renderLoop60Fps() {
     lastRenderKmh = dispSpdKmh;
     setText('kSpeed', dispSpdKmh.toFixed(1));
   }
+  if (dispOutSpd === targetOutSpd && dispOutStr === targetOutStr && dispSpdKmh === targetSpdKmh) {
+    rafOn = false;   // settled -> sleep until the next telemetry frame
+    return;
+  }
   requestAnimationFrame(renderLoop60Fps);
 }
 
@@ -2420,8 +2542,9 @@ function showTab(name, idx, btn) {
   document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
   $('page-' + name).classList.add('active');
   btn.classList.add('active');
+  curTab = name;
   send(`TAB:${idx}`);
-  if (name === 'tuning') drawCurve();
+  if (name === 'tuning') drawCurves();
   if (name === 'drive') drawChart();
   if (name === 'term') { const t = $('termOut'); t.scrollTop = t.scrollHeight; }
 }
@@ -2445,7 +2568,8 @@ function connectWs() {
     let d;
     try { d = JSON.parse(ev.data); } catch (e) { return; }
     switch (d.type) {
-      case 'fast': updateFastTelemetry(d); break;
+      case 'f':    updateFastTelemetry(d); break;
+      case 's':    updateSlowTelemetry(d); break;
       case 'dbg':  updateDebugTelemetry(d); break;
       case 'cfg':  applyConfigToUi(d); break;
       case 'prof': applyProfiles(d); break;
@@ -2462,27 +2586,27 @@ function setBadge(id, txt, cls) {
   if (e.className !== c) e.className = c;
 }
 
+// Fast frame (~14/s): e=err s=src a=armed k=kill r=rcOk b=boardOk sp=km/h v=volt
+// x=current (RoboDurden) or board temp (EFeru) w=watt o/t=output speed/steer p=profile
+let lastPre = -1, lastErrShown = -1, lastSrc = -1, lastProf = -1;
 function updateFastTelemetry(d) {
   lastFastAt = Date.now();
   setBadge('bWs', 'WS: OK', 'ok');
-  setBadge('bRc', d.rcOk ? `ELRS: ${d.lq}%` : 'ELRS: OFF', d.rcOk ? 'ok' : 'warn');
-  setBadge('bStm', d.stmOk ? 'BOARD: OK' : 'BOARD: WAIT', d.stmOk ? 'ok' : 'warn');
-  setBadge('bArm', d.kill ? 'KILL' : (d.armed ? 'ARMED' : 'LOCKED'), d.kill ? 'err' : (d.armed ? 'err' : ''));
+  setBadge('bRc', d.r ? `ELRS: ${d.lq}%` : 'ELRS: OFF', d.r ? 'ok' : 'warn');
+  setBadge('bStm', d.b ? 'BOARD: OK' : 'BOARD: WAIT', d.b ? 'ok' : 'warn');
+  setBadge('bArm', d.k ? 'KILL' : (d.a ? 'ARMED' : 'LOCKED'), d.k ? 'err' : (d.a ? 'err' : ''));
 
-  el('src0').classList.toggle('active', d.src === 0);
-  el('src1').classList.toggle('active', d.src === 1);
-  setText('activeSrcLabel', 'MODE: ' + (d.src === 0 ? 'REMOTE' : 'PHONE'));
-
-  const padBox = el('webPadContainer');
-  if (d.src === 0) {
-    padBox.classList.add('disabled');
-    if (webArmed) disarmWeb();
-  } else {
-    padBox.classList.remove('disabled');
+  if (d.s !== lastSrc) {
+    lastSrc = d.s;
+    el('src0').classList.toggle('active', d.s === 0);
+    el('src1').classList.toggle('active', d.s === 1);
+    setText('activeSrcLabel', 'MODE: ' + (d.s === 0 ? 'REMOTE' : 'PHONE'));
+    el('webPadContainer').classList.toggle('disabled', d.s === 0);
   }
+  if (d.s === 0 && webArmed) disarmWeb();
 
   // Web-ARM-UI mit dem ESP synchron halten (Kill / Auto-Disarm / Timeout)
-  if (webArmed && d.src === 1 && !d.armed) {
+  if (webArmed && d.s === 1 && !d.a) {
     const t = Date.now();
     if (!armMismatchSince) armMismatchSince = t;
     else if (t - armMismatchSince > 800) { armMismatchSince = 0; disarmWeb(); }
@@ -2490,62 +2614,73 @@ function updateFastTelemetry(d) {
     armMismatchSince = 0;
   }
 
-  targetSpdKmh = d.spd;
-  targetOutSpd = d.outSpd;
-  targetOutStr = d.outStr;
-  lastSpd = d.spd; lastPow = d.w;
+  targetSpdKmh = d.sp;
+  targetOutSpd = d.o;
+  targetOutStr = d.t;
+  lastSpd = d.sp; lastPow = d.w;
 
-  setText('kPeak', d.peak.toFixed(1));
   setText('kVolt', d.v.toFixed(2));
+  setText('kTemp', proto === 0 ? d.x.toFixed(2) : d.x.toFixed(1));
+  setText('kLq', d.lq + '%');
+  setText('kPow', Math.round(d.w));
+
+  if (d.p !== lastProf && d.p >= 0 && d.p < 3) {
+    lastProf = d.p;
+    for (let i = 0; i < 3; i++) el('prof' + i).classList.toggle('primary', d.p === i);
+    setText('ptActive', 'ACTIVE: P' + (d.p + 1));
+  }
+  activeProfNow = d.p;
+  const pd = profData[d.p] || profData[1];
+  const nsS = Math.max(1000, pd[0]), nsT = Math.max(1000, pd[1]);
+  if (nsS !== barScaleSpd || nsT !== barScaleStr) { barScaleSpd = nsS; barScaleStr = nsT; lastRenderSpd = null; lastRenderStr = null; }
+
+  el('btnAux1').classList.toggle('lit', !!d.a1);
+  el('btnAux2').classList.toggle('lit', !!d.a2);
+
+  if (d.pre !== lastPre) {
+    lastPre = d.pre;
+    let ok = 0;
+    for (let i = 0; i < 6; i++) {
+      const good = (d.pre >> i) & 1;
+      ok += good;
+      el('pc' + i).classList.toggle('ok', !!good);
+    }
+    setText('preTxt', ok + ' / 6');
+  }
+
+  const errWin = el('errWindow');
+  const hasFault = d.e > 0;
+  const show = (hasFault || manualErrPin) ? 'block' : 'none';
+  if (errWin.style.display !== show) { errWin.style.display = show; lastErrShown = -1; }
+  if (show === 'block' && d.e !== lastErrShown) {
+    lastErrShown = d.e;
+    setText('errWinTag', hasFault ? `ACTIVE: E0${d.e}` : 'MANUAL');
+    for (let i = 0; i < ERR_DEFS.length; i++) {
+      const active = (i === d.e && i !== 0);
+      el('erow' + i).classList.toggle('triggered', active);
+      setText('estat' + i, active ? 'FAULT' : (i === 0 && d.e === 0 ? 'ACTIVE' : 'OK'));
+    }
+  }
+
+  // live marker in the tuning curves
+  if (curTab === 'tuning' && (d.o !== liveSpd || d.t !== liveStr)) { liveSpd = d.o; liveStr = d.t; scheduleCurves(); }
+  else { liveSpd = d.o; liveStr = d.t; }
+  kick();
+}
+
+// Slow frame (~4/s): values that change rarely
+function updateSlowTelemetry(d) {
+  if (d.proto !== proto) { proto = d.proto; setText('kTempSub', proto === 0 ? 'TOTAL CURRENT (A)' : 'BOARD TEMP (°C)'); }
+  setText('kPeak', d.peak.toFixed(1));
   setText('kPct', d.pct);
   setText('kMinV', d.minV < 90 ? d.minV.toFixed(1) : '--');
-  if (d.proto === 0) {
-    setText('kTemp', d.amp.toFixed(2));
-    setText('kTempSub', 'TOTAL CURRENT (A)');
-  } else {
-    setText('kTemp', d.temp.toFixed(1));
-    setText('kTempSub', 'BOARD TEMP (°C)');
-  }
-  setText('kLq', d.lq + '%');
   setText('kRssi', d.rssi);
   setText('kRpm', `${d.rpmL} / ${d.rpmR}`);
   setText('kTrip', d.trip.toFixed(2));
   setText('kOdo', d.odo.toFixed(1));
-  setText('kPow', Math.round(d.w));
   setText('kPA', d.pA.toFixed(1));
   setText('kLim', d.lim + '%');
   setText('kLimSub', d.limp ? 'BATTERY LIMP' : (d.lim < 100 ? 'POT ACTIVE' : 'FULL'));
-
-  for (let i = 0; i < 3; i++) el('prof' + i).classList.toggle('primary', d.prof === i);
-  activeProfNow = d.prof;
-  const nsS = Math.max(1000, profData[d.prof][0]), nsT = Math.max(1000, profData[d.prof][1]);
-  if (nsS !== barScaleSpd || nsT !== barScaleStr) { barScaleSpd = nsS; barScaleStr = nsT; lastRenderSpd = null; lastRenderStr = null; }
-  setText('ptActive', 'ACTIVE: P' + (d.prof + 1));
-
-  el('btnAux1').classList.toggle('lit', !!d.a1);
-  el('btnAux2').classList.toggle('lit', !!d.a2);
-  lastAux1 = d.a1;
-
-  let ok = 0;
-  for (let i = 0; i < 6; i++) {
-    const good = (d.pre >> i) & 1;
-    ok += good;
-    el('pc' + i).classList.toggle('ok', !!good);
-  }
-  setText('preTxt', ok + ' / 6');
-
-  const errWin = el('errWindow');
-  const hasFault = d.err > 0;
-  const show = (hasFault || manualErrPin) ? 'block' : 'none';
-  if (errWin.style.display !== show) errWin.style.display = show;
-  if (show === 'block') {
-    setText('errWinTag', hasFault ? `ACTIVE: E0${d.err}` : 'MANUAL');
-    for (let i = 0; i < ERR_DEFS.length; i++) {
-      const active = (i === d.err && i !== 0);
-      el('erow' + i).classList.toggle('triggered', active);
-      setText('estat' + i, active ? 'FAULT' : (i === 0 && d.err === 0 ? 'ACTIVE' : 'OK'));
-    }
-  }
 }
 
 function updateDebugTelemetry(d) {
@@ -2613,7 +2748,10 @@ function applyConfigToUi(c) {
   $('dShowErr').checked = c.showErr;
   $('wSsid').value = c.wSsid;
   $('aSsid').value = c.apSsid;
+  $('aCh').value   = c.apCh;
+  $('aDbm').value  = c.txDbm;
   setText('wIp', c.staIp ? 'STA: ' + c.staIp : 'STA: --');
+  if (curTab === 'tuning') drawCurves();
 }
 
 /* ---------------- Profile (Start/Ende/Expo) ---------------- */
@@ -2633,7 +2771,7 @@ function fillProf() {
   $('pRu').value = p[6];   $('pRd').value = p[7];
   $('pRv').value = p[8];
   for (let i = 0; i < 3; i++) $('pt' + i).classList.toggle('active', i === editIdx);
-  drawCurve();
+  drawCurves();
 }
 
 function readProf() {
@@ -2648,7 +2786,7 @@ function saveProf() {
 
 /* ---------------- Canvas ---------------- */
 function sizeCanvas(c) {
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);   // 3x phones: 2x is sharp enough, half the pixels
   const w = c.clientWidth, h = c.clientHeight;
   if (!w || !h) return null;
   if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
@@ -2663,8 +2801,10 @@ function sizeCanvas(c) {
 function sampleChart() {
   chS.push(lastSpd); chW.push(lastPow);
   if (chS.length > CH_N) { chS.shift(); chW.shift(); }
-  if ($('page-drive').classList.contains('active')) drawChart();
+  if (curTab === 'drive' && !document.hidden) drawChart();
 }
+
+function arrMax(a, floor) { let m = floor; for (let i = 0; i < a.length; i++) if (a[i] > m) m = a[i]; return m; }
 
 function plotLine(g, arr, color, maxV, w, h) {
   if (arr.length < 2) return;
@@ -2683,8 +2823,8 @@ function drawChart() {
   const { g, w, h } = c;
   g.strokeStyle = 'rgba(255,255,255,0.07)'; g.lineWidth = 1;
   for (let i = 1; i < 4; i++) { g.beginPath(); g.moveTo(0, (h / 4) * i); g.lineTo(w, (h / 4) * i); g.stroke(); }
-  const mS = Math.max(10, Math.max.apply(null, chS.concat([0])));
-  const mW = Math.max(200, Math.max.apply(null, chW.concat([0])));
+  const mS = arrMax(chS, 10);
+  const mW = arrMax(chW, 200);
   plotLine(g, chW, '#f59e0b', mW, w, h);
   plotLine(g, chS, '#38bdf8', mS, w, h);
   setText('chartNow', `${lastSpd.toFixed(1)} km/h  ${Math.round(lastPow)} W`);
@@ -2692,39 +2832,95 @@ function drawChart() {
 
 const expoF = (x, e) => (1 - e) * x + e * x * x * x;
 
-function drawCurve() {
-  const c = sizeCanvas($('curve'));
-  if (!c) return;
-  const { g, w, h } = c;
-  const p = readProf();
-  const rev = Math.max(10, Math.min(100, p.rv)) / 100;
-  const maxY = Math.max(50, p.spd);
-  const mid = h / 2;
+// Same formula as shapeOutput() on the ESP: START + (END - START) * expo(|x|)
+function shapeVal(a, st, end, expoPct) {
+  if (a < 0.001) return 0;
+  const s = Math.min(st, end);
+  return s + (end - s) * expoF(Math.min(1, a), Math.min(85, expoPct) / 100);
+}
 
+let curvesPending = false;
+function scheduleCurves() {
+  if (curvesPending) return;
+  curvesPending = true;
+  requestAnimationFrame(() => { curvesPending = false; drawCurves(); });
+}
+
+function curveFrame(g, w, h) {
   g.strokeStyle = 'rgba(255,255,255,0.12)'; g.lineWidth = 1;
-  g.beginPath(); g.moveTo(0, mid); g.lineTo(w, mid); g.moveTo(w / 2, 0); g.lineTo(w / 2, h); g.stroke();
+  g.beginPath(); g.moveTo(0, h / 2); g.lineTo(w, h / 2); g.moveTo(w / 2, 0); g.lineTo(w / 2, h); g.stroke();
+}
 
+// fn(x) for stick x = -1..1 -> output value
+function curvePath(g, w, h, maxY, fn, color, alpha) {
+  const mid = h / 2;
   g.beginPath();
-  let first = true;
   for (let i = -100; i <= 100; i++) {
-    const x = i / 100, a = Math.abs(x);
-    let y = 0;
-    if (a > 0.001) {
-      const end = x < 0 ? p.spd * rev : p.spd;
-      const st = Math.min(p.spd0, end);
-      y = st + (end - st) * expoF(a, Math.min(85, p.te) / 100);
-      if (x < 0) y = -y;
-    }
+    const x = i / 100;
     const px = (x + 1) / 2 * w;
-    const py = mid - (y / maxY) * (mid - 6);
-    if (first) { g.moveTo(px, py); first = false; } else g.lineTo(px, py);
+    const py = mid - (fn(x) / maxY) * (mid - 6);
+    if (i === -100) g.moveTo(px, py); else g.lineTo(px, py);
   }
-  g.strokeStyle = '#f59e0b'; g.lineWidth = 2; g.lineJoin = 'round'; g.stroke();
+  g.globalAlpha = alpha; g.strokeStyle = color; g.lineWidth = 2; g.lineJoin = 'round'; g.stroke();
+  g.globalAlpha = 1;
+}
 
+function liveLine(g, w, h, maxY, v) {
+  const mid = h / 2;
+  const py = mid - (Math.max(-maxY, Math.min(maxY, v)) / maxY) * (mid - 6);
+  g.setLineDash([4, 4]);
+  g.strokeStyle = 'rgba(255,255,255,0.6)'; g.lineWidth = 1;
+  g.beginPath(); g.moveTo(0, py); g.lineTo(w, py); g.stroke();
+  g.setLineDash([]);
+}
+
+function curveLabels(g, w, h, top, bottom, start) {
   g.fillStyle = 'rgba(255,255,255,0.45)'; g.font = '10px ui-monospace, monospace';
-  g.fillText('+' + p.spd, w - 44, 12);
-  g.fillText('-' + Math.round(p.spd * rev), 6, h - 6);
-  g.fillText('START ' + p.spd0, w / 2 + 6, mid - 6);
+  g.fillText(top, w - 44, 12);
+  g.fillText(bottom, 6, h - 6);
+  g.fillText(start, w / 2 + 6, h / 2 - 6);
+}
+
+function drawCurves() {
+  const p = readProf();
+  const live = (editIdx === activeProfNow);
+  const idle = 'P' + (editIdx + 1) + ' NOT ACTIVE';
+  setText('liveThr', live ? 'LIVE ' + liveSpd : idle);
+  setText('liveStr', live ? 'LIVE ' + liveStr : idle);
+  const red = Math.max(0, Math.min(80, parseInt($('tStrRed').value) || 0)) / 100;
+  setText('lgRed', '-' + Math.round(red * 100));
+
+  // ---- throttle: stick -> output, reverse scaled by "Reverse max" ----
+  let c = sizeCanvas($('curve'));
+  if (c) {
+    const { g, w, h } = c;
+    const rev = Math.max(10, Math.min(100, p.rv)) / 100;
+    const maxY = Math.max(50, p.spd);
+    curveFrame(g, w, h);
+    curvePath(g, w, h, maxY, x => {
+      const y = shapeVal(Math.abs(x), p.spd0, x < 0 ? p.spd * rev : p.spd, p.te);
+      return x < 0 ? -y : y;
+    }, '#f59e0b', 1);
+    if (live) liveLine(g, w, h, maxY, liveSpd);
+    curveLabels(g, w, h, '+' + p.spd, '-' + Math.round(p.spd * rev), 'START ' + p.spd0);
+  }
+
+  // ---- steering: at standstill and at full throttle ("Reduce steering at full throttle") ----
+  c = sizeCanvas($('curveStr'));
+  if (c) {
+    const { g, w, h } = c;
+    const maxY = Math.max(50, p.str);
+    const fn = k => x => { const y = shapeVal(Math.abs(x) * k, p.str0, p.str, p.se); return x < 0 ? -y : y; };
+    curveFrame(g, w, h);
+    if (red > 0) curvePath(g, w, h, maxY, fn(1 - red), '#38bdf8', 0.4);
+    curvePath(g, w, h, maxY, fn(1), '#38bdf8', 1);
+    if (live) liveLine(g, w, h, maxY, liveStr);
+    curveLabels(g, w, h, '+' + p.str, '-' + p.str, 'START ' + p.str0);
+    if (red > 0) {
+      g.fillStyle = 'rgba(56,189,248,0.7)';
+      g.fillText('FULL THR MAX ' + Math.round(shapeVal(1 - red, p.str0, p.str, p.se)), 6, 12);
+    }
+  }
 }
 
 /* ---------------- Control ---------------- */
@@ -2756,10 +2952,9 @@ function sendWebDriveTick() {
 
 function setupTouchPad(boxId, knobId, isVertical) {
   const box = $(boxId), knob = $(knobId);
-  let active = false;
+  let active = false, r = null;
 
   const update = (cx, cy) => {
-    const r = box.getBoundingClientRect();
     const nx = Math.max(-1, Math.min(1, ((cx - r.left) / r.width) * 2 - 1));
     const ny = Math.max(-1, Math.min(1, ((cy - r.top) / r.height) * 2 - 1));
     if (isVertical) { knob.style.transform = `translate(0px, ${ny * r.height / 2}px)`; webThr = -ny * 1000; }
@@ -2770,10 +2965,16 @@ function setupTouchPad(boxId, knobId, isVertical) {
     knob.style.transform = 'translate(0px, 0px)';
     if (isVertical) webThr = 0; else webStr = 0;
   };
-  box.addEventListener('pointerdown', e => { active = true; box.setPointerCapture(e.pointerId); update(e.clientX, e.clientY); });
+  box.addEventListener('pointerdown', e => {
+    active = true;
+    r = box.getBoundingClientRect();          // once per touch, not on every move (avoids layout work)
+    box.setPointerCapture(e.pointerId);
+    update(e.clientX, e.clientY);
+  });
   box.addEventListener('pointermove', e => { if (active) update(e.clientX, e.clientY); });
   box.addEventListener('pointerup', reset);
   box.addEventListener('pointercancel', reset);
+  box.addEventListener('lostpointercapture', reset);   // finger "lost" by the browser -> back to 0
 }
 
 function setupAuxButtons() {
@@ -2784,6 +2985,7 @@ function setupAuxButtons() {
   horn.addEventListener('pointerdown', e => { horn.setPointerCapture(e.pointerId); send('AUX:2,1'); if (!t) t = setInterval(() => send('AUX:2,1'), 200); });
   horn.addEventListener('pointerup', stop);
   horn.addEventListener('pointercancel', stop);
+  horn.addEventListener('lostpointercapture', stop);
 }
 
 /* ---------------- Save ---------------- */
@@ -2816,7 +3018,10 @@ function sendShowErr() {
 }
 
 function saveWifi() { send(`SAVE_WIFI:${$('wSsid').value}|${$('wPass').value}`); }
-function saveAp()   { send(`SAVE_AP:${$('aSsid').value}|${$('aPass').value}`); }
+function saveAp() {
+  send(`SAVE_AP:${$('aSsid').value}|${$('aPass').value}`);
+  send(`SAVE_RADIO:${parseInt($('aCh').value) || 6},${parseInt($('aDbm').value) || 15}`);
+}
 function sendAction(act) { send(`ACT:${act}`); }
 
 /* ---------------- Terminal ---------------- */
@@ -2860,21 +3065,32 @@ static void ipToStr(IPAddress a, char *out, size_t n) {
   snprintf(out, n, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
 }
 
-void sendConfigJson(uint8_t clientNum) {
+// cfg/prof replies are only queued here and sent from the main loop as soon as the
+// client's TCP buffer has room (never blocking inside the WebSocket callback).
+static uint8_t cfgReqMask = 0, profReqMask = 0;
+
+void sendConfigJson(uint8_t clientNum)   { if (clientNum < 8) cfgReqMask  |= (uint8_t)(1u << clientNum); }
+void sendProfilesJson(uint8_t clientNum) { if (clientNum < 8) profReqMask |= (uint8_t)(1u << clientNum); }
+
+static size_t clampLen(int n, size_t sz) {
+  if (n < 0) return 0;
+  return ((size_t)n >= sz) ? sz - 1 : (size_t)n;
+}
+
+static size_t buildConfigJson(char *buf, size_t sz) {
   static char ssidEsc[72], apEsc[56], ip[20];
   jsonEscape(cfg.staSsid, ssidEsc, sizeof(ssidEsc));
   jsonEscape(cfg.apSsid, apEsc, sizeof(apEsc));
   ip[0] = '\0';
   if (WiFi.status() == WL_CONNECTED) ipToStr(WiFi.localIP(), ip, sizeof(ip));
 
-  static char buf[1024];
-  snprintf(buf, sizeof(buf),
+  int n = snprintf(buf, sz,
     "{\"type\":\"cfg\",\"autoRc\":%d,\"chThr\":%u,\"chSteer\":%u,\"chArm\":%u,\"chProf\":%u,\"chBrake\":%u,\"chRev\":%u,"
     "\"bidir\":%d,\"invThr\":%d,\"invStr\":%d,\"invArm\":%d,\"dead\":%u,"
     "\"chKill\":%u,\"chLim\":%u,\"chAux1\":%u,\"chAux2\":%u,\"a1Auto\":%d,\"a1Inv\":%d,\"a2Inv\":%d,"
     "\"wheel\":%u,\"vcal\":%.2f,\"strRed\":%u,\"trim\":%d,\"bWarn\":%u,\"bCut\":%u,\"bLimp\":%u,\"limMin\":%u,\"idle\":%u,"
     "\"proto\":%u,\"stmBaud\":%lu,\"crcMode\":%u,\"txMs\":%u,\"showErr\":%d,\"ignCrc\":%d,\"pauseTx\":%d,"
-    "\"wSsid\":\"%s\",\"apSsid\":\"%s\",\"staIp\":\"%s\"}",
+    "\"wSsid\":\"%s\",\"apSsid\":\"%s\",\"staIp\":\"%s\",\"txDbm\":%u,\"apCh\":%u}",
     cfg.autoSwitchRc ? 1 : 0, cfg.chThr, cfg.chSteer, cfg.chArm, cfg.chProfile, cfg.chBrake, cfg.chReverse,
     cfg.thrBidirectional ? 1 : 0, cfg.invThr ? 1 : 0, cfg.invSteer ? 1 : 0, cfg.invArm ? 1 : 0, cfg.deadzoneUs,
     ext.chKill, ext.chLimit, ext.chAux1, ext.chAux2, ext.aux1AutoArm ? 1 : 0, ext.aux1Inv ? 1 : 0, ext.aux2Inv ? 1 : 0,
@@ -2882,55 +3098,85 @@ void sendConfigJson(uint8_t clientNum) {
     ext.batLimpPct, ext.limitMinPct, ext.idleDisarmMin,
     cfg.protoMode, (unsigned long)cfg.stmBaud, cfg.crcMode, cfg.txIntervalMs, cfg.showErrManual ? 1 : 0,
     cfg.ignoreChecksum ? 1 : 0, cfg.pauseTx ? 1 : 0,
-    ssidEsc, apEsc, ip
+    ssidEsc, apEsc, ip, ext.wifiTxDbm, ext.apChannel
   );
-  webSocket.sendTXT(clientNum, buf);
+  return clampLen(n, sz);
 }
 
-void sendProfilesJson(uint8_t clientNum) {
-  static char buf[320];
-  int n = snprintf(buf, sizeof(buf), "{\"type\":\"prof\",\"act\":%u,\"p\":[", profIdx());
-  for (uint8_t i = 0; i < 3; i++) {
+static size_t buildProfilesJson(char *buf, size_t sz) {
+  int n = snprintf(buf, sz, "{\"type\":\"prof\",\"act\":%u,\"p\":[", profIdx());
+  for (uint8_t i = 0; i < 3 && n > 0 && (size_t)n < sz; i++) {
     ProfileConfig &p = cfg.profiles[i];
     ProfileExt    &e = ext.prof[i];
-    n += snprintf(buf + n, sizeof(buf) - n, "%s[%d,%d,%d,%d,%u,%u,%u,%u,%u]", i ? "," : "",
+    n += snprintf(buf + n, sz - n, "%s[%d,%d,%d,%d,%u,%u,%u,%u,%u]", i ? "," : "",
                   p.maxSpeed, p.maxSteer, e.startSpeed, e.startSteer, p.thrExpo, p.steerExpo,
                   p.rampStep, e.rampDown, e.revLimitPct);
   }
-  snprintf(buf + n, sizeof(buf) - n, "]}");
-  webSocket.sendTXT(clientNum, buf);
+  if (n > 0 && (size_t)n < sz) n += snprintf(buf + n, sz - n, "]}");
+  return clampLen(n, sz);
 }
 
-void broadcastFastTelemetry() {
-  if (webSocket.connectedClients() == 0) return;
-  if (ESP.getFreeHeap() < 9000) return; // heap protection
+// At most one queued cfg/prof reply per call, only to a client with room in its TCP buffer.
+static void servicePendingReplies() {
+  if (!cfgReqMask && !profReqMask) return;
+  static char buf[1024];
+  for (uint8_t i = 0; i < WEBSOCKETS_SERVER_CLIENT_MAX; i++) {
+    uint8_t bit = (uint8_t)(1u << i);
+    bool wantCfg = cfgReqMask & bit, wantProf = profReqMask & bit;
+    if (!wantCfg && !wantProf) continue;
+    size_t n = wantCfg ? buildConfigJson(buf, sizeof(buf)) : buildProfilesJson(buf, sizeof(buf));
+    uint8_t s = webSocket.sendState(i, n);
+    if (s == 1) continue;                                   // busy -> try again next loop
+    if (s == 2) webSocket.sendTXT(i, (const uint8_t *)buf, n);
+    if (wantCfg) cfgReqMask &= (uint8_t)~bit; else profReqMask &= (uint8_t)~bit;
+    return;
+  }
+}
+
+// Fast telemetry: only what changes quickly (~180 bytes). Rarely changing values go into
+// the slow message. Small frames fit into the ESP's small TCP buffer (1 KB with lwIP
+// "Lower Memory") - the old 450-byte frame filled it after two messages.
+// Returns true if a connected client had to be skipped (buffer full).
+bool broadcastFastTelemetry() {
+  if (webSocket.connectedClients() == 0) return false;
+  if (ESP.getFreeHeap() < 6000) return false;   // heap protection
 
   uint32_t now = millis();
   bool stmOk = (state.stmRxFrames > 0) && ((now - state.lastStmRxMs) < STM_TIMEOUT_MS);
   bool statsFresh = (linkStats.lastStatsMs > 0) && ((now - linkStats.lastStatsMs) < 1200);
   uint8_t lq = statsFresh ? linkStats.lq : 0;   // keine "Geister"-LQ nach Link-Verlust
+  float x = (cfg.protoMode == PROTO_ROBO) ? state.ampTotal : state.boardTempC;
 
-  static char buf[480];
-  snprintf(buf, sizeof(buf),
-    "{\"type\":\"fast\",\"err\":%u,\"src\":%u,\"proto\":%u,\"rcOk\":%d,\"stmOk\":%d,\"armed\":%d,"
-    "\"spd\":%.1f,\"peak\":%.1f,\"v\":%.2f,\"pct\":%u,\"minV\":%.1f,\"temp\":%.1f,\"amp\":%.2f,\"pA\":%.1f,\"w\":%.0f,"
-    "\"lq\":%u,\"rssi\":%u,\"rpmL\":%d,\"rpmR\":%d,\"trip\":%.2f,\"odo\":%.1f,\"prof\":%u,\"outSpd\":%d,\"outStr\":%d,"
-    "\"lim\":%u,\"limp\":%d,\"kill\":%d,\"a1\":%d,\"a2\":%d,\"pre\":%u}",
-    state.activeErr, cfg.ctrlSource, cfg.protoMode, state.rcConnected ? 1 : 0, stmOk ? 1 : 0, isArmed() ? 1 : 0,
-    state.speedKmh, state.peakSpeedKmh, state.voltageV, state.batPercent, state.minVoltageV, state.boardTempC,
-    state.ampTotal, state.peakAmp, state.powerW,
-    lq, linkStats.rssi1, state.rpmL, state.rpmR, state.tripKm, ext.totalKm + state.odoPendingKm, profIdx(),
-    state.outSpeed, state.outSteer,
-    state.limitPct, state.limpActive ? 1 : 0, state.killActive ? 1 : 0, state.aux1On ? 1 : 0, state.aux2On ? 1 : 0,
-    state.preMask
+  static char buf[256];
+  int n = snprintf(buf, sizeof(buf),
+    "{\"type\":\"f\",\"e\":%u,\"s\":%u,\"a\":%d,\"k\":%d,\"r\":%d,\"b\":%d,\"sp\":%.1f,\"v\":%.2f,\"x\":%.2f,"
+    "\"w\":%.0f,\"o\":%d,\"t\":%d,\"lq\":%u,\"a1\":%d,\"a2\":%d,\"pre\":%u,\"p\":%u}",
+    state.activeErr, cfg.ctrlSource, isArmed() ? 1 : 0, state.killActive ? 1 : 0,
+    state.rcConnected ? 1 : 0, stmOk ? 1 : 0, state.speedKmh, state.voltageV, x,
+    state.powerW, state.outSpeed, state.outSteer, lq, state.aux1On ? 1 : 0, state.aux2On ? 1 : 0,
+    state.preMask, profIdx()
   );
-  webSocket.broadcastTXT(buf);
+  return wsSend(-1, buf, clampLen(n, sizeof(buf)));
 }
 
-void broadcastDebugTelemetry() {
-  if (webSocket.connectedClients() == 0) return;
-  if (state.uiActiveTab != 1 && state.uiActiveTab != 3) return;
-  if (ESP.getFreeHeap() < 10000) return;
+bool broadcastSlowTelemetry() {
+  if (webSocket.connectedClients() == 0) return false;
+  if (ESP.getFreeHeap() < 6000) return false;
+  static char buf[256];
+  int n = snprintf(buf, sizeof(buf),
+    "{\"type\":\"s\",\"proto\":%u,\"peak\":%.1f,\"pct\":%u,\"minV\":%.1f,\"pA\":%.1f,\"rssi\":%u,"
+    "\"rpmL\":%d,\"rpmR\":%d,\"trip\":%.2f,\"odo\":%.1f,\"lim\":%u,\"limp\":%d}",
+    cfg.protoMode, state.peakSpeedKmh, state.batPercent, state.minVoltageV, state.peakAmp, linkStats.rssi1,
+    state.rpmL, state.rpmR, state.tripKm, ext.totalKm + state.odoPendingKm,
+    state.limitPct, state.limpActive ? 1 : 0
+  );
+  return wsSend(-1, buf, clampLen(n, sizeof(buf)));
+}
+
+bool broadcastDebugTelemetry() {
+  if (webSocket.connectedClients() == 0) return false;
+  if (state.uiActiveTab != 1 && state.uiActiveTab != 3) return false;
+  if (ESP.getFreeHeap() < 8000) return false;
 
   static char hexStr[32];
   snprintf(hexStr, sizeof(hexStr), "%02X %02X %02X %02X %02X %02X %02X %02X",
@@ -2948,7 +3194,7 @@ void broadcastDebugTelemetry() {
   const char *crcLabel = (activeCrc > 0 && activeCrc < CRC_MODE_COUNT) ? CRC_MODE_NAMES[activeCrc] : "SCANNING...";
 
   static char buf[820];
-  snprintf(buf, sizeof(buf),
+  int n = snprintf(buf, sizeof(buf),
     "{\"type\":\"dbg\",\"fLen\":%u,\"rcPkts\":%lu,\"rcStats\":%lu,\"rcCrc\":%lu,"
     "\"stmPkts\":%lu,\"stmCrc\":%lu,\"stmShort\":%lu,\"stmHdr\":%lu,\"stmBps\":%lu,\"stmDt\":%u,"
     "\"crcName\":\"%s\",\"rxCrc\":\"%04X\",\"calcCrc\":\"%04X\",\"rawV\":%.2f,\"rawT\":%d,\"rawL\":%d,\"rawR\":%d,"
@@ -2965,7 +3211,7 @@ void broadcastDebugTelemetry() {
     rcChannels[6], rcChannels[7], rcChannels[8], rcChannels[9], rcChannels[10], rcChannels[11],
     rcChannels[12], rcChannels[13], rcChannels[14], rcChannels[15]
   );
-  webSocket.broadcastTXT(buf);
+  return wsSend(-1, buf, clampLen(n, sizeof(buf)));
 }
 
 void onWsEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t length) {
@@ -2977,6 +3223,19 @@ void onWsEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t length) {
   }
   if (type == WStype_DISCONNECTED) {
     if (termClient == (int8_t)num) termClient = -1;
+    if (num < 8) {
+      cfgReqMask  &= (uint8_t)~(1u << num);
+      profReqMask &= (uint8_t)~(1u << num);
+    }
+    if (state.webArmed && state.webOwner == (int8_t)num) {
+      // Steuerndes Handy weg -> sofort aus, nicht erst nach dem 350-ms-Timeout
+      state.webArmed    = false;
+      state.webTimedOut = true;
+      state.webThrRaw   = 0;
+      state.webSteerRaw = 0;
+      klog("Driving phone disconnected - disarmed");
+    }
+    if (state.webOwner == (int8_t)num) state.webOwner = -1;
     klog("WS client %u disconnected", num);
     return;
   }
@@ -2992,8 +3251,13 @@ void onWsEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t length) {
       if (arm == 1) {
         if (state.webLock || state.killActive) {
           // nach Kill / Auto-Disarm erst nach aktivem Entschaerfen wieder moeglich
+        } else if (state.webArmed && state.webOwner != (int8_t)num) {
+          // ein anderes Geraet faehrt gerade - ignorieren (zweiter Tab / zweites Handy)
         } else if (state.webArmed || abs(thr) <= 60) {
-          if (!state.webArmed) state.lastActivityMs = millis();
+          if (!state.webArmed) {
+            state.lastActivityMs = millis();
+            state.webOwner       = (int8_t)num;
+          }
           state.webArmed     = true;
           state.webTimedOut  = false;
           state.webThrRaw    = thr;
@@ -3001,8 +3265,9 @@ void onWsEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t length) {
           state.lastWebCmdMs = millis();
         }
       } else {
-        state.webArmed    = false;   // aktives Entschaerfen -> kein E03
+        state.webArmed    = false;   // aktives Entschaerfen -> kein E03 (von jedem Client erlaubt)
         state.webLock     = false;
+        state.webOwner    = -1;
         state.webThrRaw   = 0;
         state.webSteerRaw = 0;
       }
@@ -3110,7 +3375,11 @@ void onWsEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t length) {
     unsigned long bd = cfg.stmBaud;
     unsigned int txMs = cfg.txIntervalMs;
     int ic = 0, pt = 0, cm = cfg.crcMode, pm = cfg.protoMode;
-    if (sscanf(msg + 10, "%lu,%u,%d,%d,%d,%d", &bd, &txMs, &ic, &pt, &cm, &pm) >= 4) {
+    if (isArmed()) {
+      // Protokoll/Baud/CRC/TX-Pause waehrend der Fahrt = Board verliert die Befehle
+      klog("UART settings rejected: ARMED - disarm first");
+      sendConfigJson(num);    // UI auf die gueltigen Werte zuruecksetzen
+    } else if (sscanf(msg + 10, "%lu,%u,%d,%d,%d,%d", &bd, &txMs, &ic, &pt, &cm, &pm) >= 4) {
       applyProtocol(pm);
       applyBaud((uint32_t)bd);
       cfg.txIntervalMs   = constrain((uint16_t)txMs, (uint16_t)10, (uint16_t)200);
@@ -3151,6 +3420,16 @@ void onWsEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t length) {
       } else {
         klog("AP error: name 1-23 chars, password min. 8");
       }
+    }
+  } else if (strncmp(msg, "SAVE_RADIO:", 11) == 0) {
+    int ch = 0, dbm = 0;
+    if (sscanf(msg + 11, "%d,%d", &ch, &dbm) == 2) {
+      ext.apChannel = (uint8_t)constrain(ch, 1, 13);
+      ext.wifiTxDbm = (uint8_t)constrain(dbm, 5, 20);
+      WiFi.setOutputPower((float)ext.wifiTxDbm);   // Sendeleistung sofort, Kanal nach Neustart
+      markConfigDirty();
+      klog("Wi-Fi: %u dBm, channel %u (channel after reboot)", ext.wifiTxDbm, ext.apChannel);
+      sendConfigJson(num);
     }
   } else if (strncmp(msg, "ACT:", 4) == 0) {
     const char *act = msg + 4;
@@ -3260,7 +3539,11 @@ static void runControlTasks() {
       }
     }
     updateControlAndFailsafe(dt);
-    if (!receivingFrame && (now - lastStmByteMs) >= 4 && (now - lastStmTxMs) >= cfg.txIntervalMs) {
+    // Normally send in a quiet gap of the board's feedback stream. If the RX line never goes
+    // quiet (noise, wrong baud rate), send anyway after two intervals instead of never.
+    uint32_t sinceTx = now - lastStmTxMs;
+    bool rxQuiet = !receivingFrame && (now - lastStmByteMs) >= 4;
+    if ((rxQuiet && sinceTx >= cfg.txIntervalMs) || sinceTx >= 2U * cfg.txIntervalMs) {
       sendStmCommand(state.outSteer, state.outSpeed);
     }
   }
@@ -3277,42 +3560,83 @@ static void runControlTasks() {
   updateStatusLed();
 }
 
-// A WebSocket send that takes long blocks the whole loop (the board then brakes).
-// Measure it and back off automatically.
-static void noteWsTiming(uint32_t startUs) {
-  uint32_t ms = (micros() - startUs) / 1000UL;
+// Telemetry rate adapts to the phone: when its TCP buffer is full, frames are dropped
+// (never waited for) and the rate halves; after 4 s without drops it speeds up again.
+static void noteWsResult(bool dropped) {
+  static uint32_t lastDropMs = 0, lastLogMs = 0;
   uint32_t now = millis();
-  if (ms >= 25) {
-    telemSlow++;
-    if (ms > telemSlowMaxMs) telemSlowMaxMs = ms;
-    lastSlowMs = now;
-    if (fastIntervalMs < 400) fastIntervalMs *= 2;
-    static uint32_t lastLogMs = 0;
-    if (now - lastLogMs > 5000) { lastLogMs = now; klog("WS send slow (%lu ms) - telemetry slowed down", (unsigned long)ms); }
-  } else if (fastIntervalMs > 60 && (now - lastSlowMs) > 4000) {
-    fastIntervalMs = (fastIntervalMs > 120) ? fastIntervalMs / 2 : 60;
-    lastSlowMs = now;
+  if (dropped) {
+    lastDropMs = now;
+    if (fastIntervalMs < 480) fastIntervalMs *= 2;
+    if (now - lastLogMs > 10000) { lastLogMs = now; klog("Phone Wi-Fi slow - telemetry rate reduced"); }
+  } else if (fastIntervalMs > FAST_TEL_MS && (now - lastDropMs) > 4000) {
+    fastIntervalMs = (fastIntervalMs / 2 > FAST_TEL_MS) ? fastIntervalMs / 2 : FAST_TEL_MS;
+    lastDropMs = now;
   }
 }
 
-// Sends the web page in small chunks and keeps the control loop and both UARTs alive in between.
+static char pageEtag[16] = "";
+
+// Keeps the control loop and both UARTs alive while the web page is being sent.
+static void keepAliveWhileBusy() {
+  pollCrsfUart();
+  pollStmUart();
+  webSocket.loop();
+  runControlTasks();
+  yield();
+}
+
+// Sends the web page without ever blocking: a chunk is only written when the TCP buffer
+// has room for it (a blocking write could stall the loop for seconds on bad Wi-Fi).
+// Reloads are answered with "304 Not Modified" (ETag) - the page then appears instantly.
 static void servePage() {
+  if (pageEtag[0] && server.header("If-None-Match") == pageEtag) {
+    server.sendHeader("ETag", pageEtag);
+    server.send(304);
+    return;
+  }
   const size_t total = sizeof(INDEX_HTML) - 1;
+  server.sendHeader("ETag", pageEtag);
+  server.sendHeader("Cache-Control", "no-cache");
   server.setContentLength(total);
   server.send(200, "text/html", "");
+  WiFiClient &cl = server.client();
   const uint32_t startMs = millis();
   size_t pos = 0;
   while (pos < total) {
+    if (!cl.connected() || (millis() - startMs) > 15000UL) break;
+    int room = cl.availableForWrite();
+    if (room < 256) { keepAliveWhileBusy(); continue; }
     size_t n = total - pos;
+    if (n > (size_t)room) n = (size_t)room;
     if (n > 1024) n = 1024;
     server.sendContent_P(INDEX_HTML + pos, n);
     pos += n;
-    pollCrsfUart();
-    pollStmUart();
-    webSocket.loop();
-    runControlTasks();
-    yield();
-    if (!server.client().connected() || (millis() - startMs) > 15000UL) break;
+    keepAliveWhileBusy();
+  }
+}
+
+// Router (STA) watchdog. While the ESP searches for an unreachable router it hops over all
+// channels - the own network hops along and phones hang in "connecting...". So the STA part
+// is switched off 10 s after boot (or 5 s after losing the router, e.g. driving away).
+static void handleStaWatchdog(uint32_t now) {
+  static uint32_t lastCheckMs = 0, badSinceMs = 0;
+  if (now - lastCheckMs < 500) return;
+  lastCheckMs = now;
+  if (!(WiFi.getMode() & WIFI_STA)) return;
+  if (WiFi.status() == WL_CONNECTED) {
+    if (staConnecting) klog("Router connected (channel %u)", WiFi.channel());
+    staConnecting = false;
+    badSinceMs = 0;
+    return;
+  }
+  if (badSinceMs == 0) badSinceMs = now;
+  if (now - badSinceMs >= (staConnecting ? 10000UL : 5000UL)) {
+    WiFi.disconnect(false);
+    WiFi.mode(WIFI_AP);
+    klog(staConnecting ? "Router not reachable - AP only" : "Router lost - AP only (reboot to retry)");
+    staConnecting = false;
+    badSinceMs = 0;
   }
 }
 
@@ -3348,27 +3672,46 @@ void setup() {
 
   // SoftwareSerial for the hoverboard mainboard
   initStmSerial(cfg.stmBaud);
+  sendStmCommand(0, 0);                // immediately a valid "stop" frame after a (brownout) reset
 
-  // Pure WIFI_AP avoids channel-hopping freezes when no router is used
-  if (strlen(cfg.staSsid) > 0) {
-    WiFi.mode(WIFI_AP_STA);
-    WiFi.softAP(cfg.apSsid, cfg.apPass, 6);
+  // Pure WIFI_AP avoids channel-hopping freezes when no router is used.
+  // Reduced TX power = smaller current peaks on the 3.3 V rail (brownouts) - 15 dBm is
+  // plenty for a phone next to the kart.
+  bool useSta = strlen(cfg.staSsid) > 0;
+  WiFi.mode(useSta ? WIFI_AP_STA : WIFI_AP);
+  WiFi.setOutputPower((float)ext.wifiTxDbm);
+  WiFi.softAP(cfg.apSsid, cfg.apPass, ext.apChannel, 0, 4);
+  if (useSta) {
+    WiFi.setAutoReconnect(false);      // no endless channel scanning; the watchdog decides
     WiFi.begin(cfg.staSsid, cfg.staPass);
     staConnecting = true;
-  } else {
-    WiFi.mode(WIFI_AP);
-    WiFi.softAP(cfg.apSsid, cfg.apPass, 6);
   }
 
+  snprintf(pageEtag, sizeof(pageEtag), "\"%08lx\"",
+           (unsigned long)fnv1a(__DATE__ __TIME__, sizeof(__DATE__ __TIME__)));
+  server.collectHeaders("If-None-Match");
   server.on("/", servePage);
   server.on("/favicon.ico", []() { server.send(204); });   // answer the browser request quietly
 #if ENABLE_OTA
+  // A firmware upload blocks the ESP for seconds - never while the kart is armed.
+  server.addHook([](const String &method, const String &url, WiFiClient *client,
+                    ESP8266WebServer::ContentTypeFunction) {
+    if (method == "POST" && url.startsWith("/update") && isArmed()) {
+      client->print(F("HTTP/1.1 423 Locked\r\nContent-Type: text/plain\r\nConnection: close\r\n"
+                      "Content-Length: 30\r\n\r\nARMED - disarm before updating"));
+      return ESP8266WebServer::CLIENT_MUST_STOP;
+    }
+    return ESP8266WebServer::CLIENT_REQUEST_CAN_CONTINUE;
+  });
   httpUpdater.setup(&server, "/update", "admin", cfg.apPass);   // OTA update via browser
 #endif
   server.begin();
 
   webSocket.begin();
   webSocket.onEvent(onWsEvent);
+  // Ping every 3 s; a client that does not answer twice is dropped. Otherwise dead phone
+  // connections stay forever, occupy the 5 client slots and block new connections.
+  webSocket.enableHeartbeat(3000, 2500, 2);
 
   klog("Boot OK  Reset: %s", ESP.getResetReason().c_str());
   if (ri && ri->reason >= 1 && ri->reason <= 3) {
@@ -3380,6 +3723,7 @@ void setup() {
 
 void loop() {
   static uint32_t lastFastTelMs = 0;
+  static uint32_t lastSlowTelMs = 0;
   static uint32_t lastDbgTelMs  = 0;
 
   pollCrsfUart();
@@ -3388,39 +3732,25 @@ void loop() {
   webSocket.loop();
 
   uint32_t now = millis();
-
-  // Give up the STA scan after 10 s if the router is out of range -> SoftAP stays 100% stable
-  if (staConnecting && now > 10000) {
-    if (WiFi.status() != WL_CONNECTED) {
-      WiFi.disconnect(false);
-      WiFi.mode(WIFI_AP);
-      klog("Router not reachable - AP only");
-    } else {
-      klog("Router connected");
-    }
-    staConnecting = false;
-  }
-
+  handleStaWatchdog(now);
   runControlTasks();
 
-  // Fast telemetry for smooth bars (rate adapts automatically if the phone link is slow)
+  // At most one telemetry message per loop pass (spreads the network work).
+  // None of these sends can block: a busy phone simply misses a frame.
+  uint32_t slowEvery = (fastIntervalMs * 3 > 250) ? fastIntervalMs * 3 : 250;
   if (now - lastFastTelMs >= fastIntervalMs) {
     lastFastTelMs = now;
-    uint32_t t0 = micros();
-    broadcastFastTelemetry();
-    noteWsTiming(t0);
+    noteWsResult(broadcastFastTelemetry());
+  } else if (now - lastSlowTelMs >= slowEvery) {
+    lastSlowTelMs = now;
+    broadcastSlowTelemetry();
+  } else if (now - lastDbgTelMs >= 300) {
+    // Debug / channel data, only while the matching tab is open. Big frame: if it did not
+    // fit, try again in 50 ms instead of waiting a full period.
+    lastDbgTelMs = broadcastDebugTelemetry() ? now - 250 : now;
   }
 
-  // Debug / channel data, only while the matching tab is open
-  if (now - lastDbgTelMs >= 300) {
-    lastDbgTelMs = now;
-    uint32_t t0 = micros();
-    broadcastDebugTelemetry();
-    noteWsTiming(t0);
-  }
-
-  uint32_t t1 = micros();
+  servicePendingReplies();
   flushOutput(false);
-  noteWsTiming(t1);
   handleConfigSave(now);
 }
