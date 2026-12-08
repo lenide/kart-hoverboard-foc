@@ -117,6 +117,7 @@ extern int16_t batVoltage;              // global variable for battery voltage
   extern volatile int32_t batFastFilt;    // 512 * fast low-pass filtered battery ADC (tau ~32 ms), from bldc.c ISR
   static int32_t regenLimFixdt = REGEN_LIM_MARGIN << 4;  // Brake limit [cmd] in fixdt(1,32,4)
   int16_t        regenCurr     = 0;                      // Measured regen (charge) current [A*100], for debugging
+  int16_t        regenBatCurr  = 0;                      // Filtered battery current [A*100], + discharge / - charge (feedback)
   int16_t        regenVolt     = 0;                      // Fast battery voltage [V*100], for debugging
   int8_t         regenDcSign   = REGEN_DC_SIGN;          // Shunt sign (+1/-1) so that discharge is positive. Learned at runtime
   uint8_t        regenSignLearned = 0;                   // 1 = sign confirmed while driving
@@ -526,6 +527,7 @@ int main(void) {
         int32_t iChg   = -iBat;                                                                // [A*100] net charge current (negative = discharge)
         int32_t iRegen = MAX(iChg, 0);                                                         // [A*100] charge current
         regenCurr      = (int16_t)iRegen;
+        regenBatCurr   = (int16_t)CLAMP(iBat, -32000, 32000);
 
         // Fast battery voltage at the board [V*100]. It rises while braking because of the battery's internal resistance
         int32_t vBat   = ((batFastFilt >> 3) * BAT_CALIB_REAL_VOLTAGE) / (BAT_CALIB_ADC * 64);
@@ -801,7 +803,13 @@ int main(void) {
         #endif
         #if defined(FEEDBACK_SERIAL_USART3)
           if(__HAL_DMA_GET_COUNTER(huart3.hdmatx) == 0) {
+            #if defined(FEEDBACK_CMDLED_IS_CURRENT) && defined(REGEN_ACTIVE)
+            Feedback.cmdLed     = (uint16_t)regenBatCurr;         // battery current [A*100], filtered, signed
+            #elif defined(FEEDBACK_CMDLED_IS_CURRENT)
+            Feedback.cmdLed     = (uint16_t)dc_curr;              // DC link current [A*100], unfiltered
+            #else
             Feedback.cmdLed     = (uint16_t)sideboard_leds_R;
+            #endif
             Feedback.checksum   = (uint16_t)(Feedback.start ^ Feedback.cmd1 ^ Feedback.cmd2 ^ Feedback.speedR_meas ^ Feedback.speedL_meas
 #ifdef ENABLE_ODOMETRY
                                            ^ Feedback.wheelR_cnt ^ Feedback.wheelL_cnt
