@@ -30,6 +30,7 @@
 #include "BLDC_controller.h"
 #include "rtwtypes.h"
 #include "comms.h"
+#include "kartlink.h"
 
 #if defined(DEBUG_I2C_LCD) || defined(SUPPORT_LCD)
 #include "hd44780.h"
@@ -1030,6 +1031,11 @@ void handleTimeout(void) {
 
     // In case of timeout bring the system to a Safe State
     if (timeoutFlgADC || timeoutFlgSerial || timeoutFlgGen) {
+      #ifdef KARTLINK_ENABLE
+      if (kl_estopActive()) {
+        ctrlModReq = ctrlModReqRaw;                                     // emergency stop: keep torque control, main.c brakes
+      } else
+      #endif
       ctrlModReq  = OPEN_MODE;                                          // Request OPEN_MODE. This will bring the motor power to 0 in a controlled way
       input1[inIdx].cmd  = 0;
       input2[inIdx].cmd  = 0;
@@ -1190,6 +1196,11 @@ void usart3_rx_check(void)
       }
       usart_process_command(&commandR_raw, &commandR, 3);               // Process data
     }
+    #ifdef KARTLINK_ENABLE
+    else {
+      kl_rxBad();                                                       // chunk with the wrong length = broken frame
+    }
+    #endif
   }
   #endif // CONTROL_SERIAL_USART3
 
@@ -1290,6 +1301,24 @@ void usart_process_command(SerialCommand *command_in, SerialCommand *command_out
         }
       }
     }
+  #elif defined(KARTLINK_ENABLE)
+  int16_t steer, speed;
+  if (kl_rxFrame(command_in, &steer, &speed)) {   // checks start, CRC16 and sequence; gates the input (armed / E-stop)
+    *command_out       = *command_in;
+    command_out->steer = steer;
+    command_out->speed = speed;
+    if (usart_idx == 3) {
+      #ifdef CONTROL_SERIAL_USART3
+      timeoutFlgSerial_R = 0;
+      timeoutCntSerial_R = 0;
+      #endif
+    } else if (usart_idx == 2) {
+      #ifdef CONTROL_SERIAL_USART2
+      timeoutFlgSerial_L = 0;
+      timeoutCntSerial_L = 0;
+      #endif
+    }
+  }
   #else
   uint16_t checksum;
   if (command_in->start == SERIAL_START_FRAME) {

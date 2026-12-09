@@ -30,6 +30,7 @@
 #include "BLDC_controller.h"      /* BLDC's header file */
 #include "rtwtypes.h"
 #include "comms.h"
+#include "kartlink.h"
 
 #if defined(DEBUG_I2C_LCD) || defined(SUPPORT_LCD)
 #include "hd44780.h"
@@ -118,6 +119,7 @@ extern int16_t batVoltage;              // global variable for battery voltage
   static int32_t regenLimFixdt = REGEN_LIM_MARGIN << 4;  // Brake limit [cmd] in fixdt(1,32,4)
   int16_t        regenCurr     = 0;                      // Measured regen (charge) current [A*100], for debugging
   int16_t        regenBatCurr  = 0;                      // Filtered battery current [A*100], + discharge / - charge (feedback)
+  uint8_t        regenLimiting = 0;                      // 1 = the regen limit cuts the requested brake (feedback)
   int16_t        regenVolt     = 0;                      // Fast battery voltage [V*100], for debugging
   int8_t         regenDcSign   = REGEN_DC_SIGN;          // Shunt sign (+1/-1) so that discharge is positive. Learned at runtime
   uint8_t        regenSignLearned = 0;                   // 1 = sign confirmed while driving
@@ -155,6 +157,7 @@ int16_t left_dc_curr;            // global variable for Left DC Link current
 int16_t right_dc_curr;           // global variable for Right DC Link current
 int16_t dc_curr;                 // global variable for Total DC Link current 
 uint8_t brakePendulumLock;       // 1 = electric brake pendulum detected (wheel swinging on the stand), brake paused
+uint8_t klVlimActive;            // 1 = KartLink speed limit active (n_max below N_MOT_MAX)
 int16_t cmdL;                    // global variable for Left Command
 int16_t cmdR;                    // global variable for Right Command 
 
@@ -182,7 +185,9 @@ typedef struct{
   uint16_t  cmdLed;
   uint16_t  checksum;
 } SerialFeedback;
+#ifndef KARTLINK_ENABLE
 static SerialFeedback Feedback;
+#endif
 #endif
 #if defined(FEEDBACK_SERIAL_USART2)
 static uint8_t sideboard_leds_L;
@@ -504,6 +509,45 @@ int main(void) {
         }
       #endif
 
+      // ####### KARTLINK: SPEED LIMIT + EMERGENCY STOP #######
+      #ifdef KARTLINK_ENABLE
+        kl_tick();                                                  // watchdog: gap detection, latch, release
+
+        // Speed limit from the ESP through the controller's own speed protection (n_max, acts on the voltage in the
+        // motor interrupt). A lower limit that becomes active while faster is approached gently (KL_VLIM_DROP).
+        {
+          static int32_t nMaxFix = (int32_t)N_MOT_MAX << 4;
+          uint16_t vl  = kl_vlimRpm();
+          int32_t  tgt = vl ? ((int32_t)CLAMP(vl, 20, N_MOT_MAX) << 4) : ((int32_t)N_MOT_MAX << 4);
+          if (tgt >= nMaxFix) {
+            nMaxFix = tgt;                                          // higher limit / off: immediately
+          } else {
+            int32_t from = MIN(nMaxFix, MAX(tgt, (int32_t)speedAvgAbs << 4));   // never above the current speed
+            nMaxFix = MAX(tgt, from - KL_VLIM_DROP);
+          }
+          rtP_Left.n_max = rtP_Right.n_max = (int16_t)nMaxFix;
+          klVlimActive = (nMaxFix < ((int32_t)N_MOT_MAX << 4));
+        }
+
+        // Emergency stop: full brake against the motion, ramped in over KL_ESTOP_RAMP, faded out 60 -> 10 rpm,
+        // no steering. Placed before the regen limiter, so the battery / BMS stay protected.
+        {
+          static int16_t estopMag = 0;
+          if (kl_estopActive()) {
+            estopMag = MIN(estopMag + KL_ESTOP_RAMP, KL_ESTOP_BRAKE);
+            int16_t mag = (int16_t)(((int32_t)estopMag * speedBlend) >> 15);
+            if      (speedAvgAbs < 10) { speed = 0; }
+            else if (speedAvg > 0)     { speed = -mag; }
+            else                       { speed =  mag; }
+            steer = 0;
+            speedRateFixdt = (int16_t)(speed << 4);  speedFixdt = (int32_t)speed << 16;   // filters follow -> no jump on release
+            steerRateFixdt = 0;                       steerFixdt = 0;
+          } else {
+            estopMag = 0;
+          }
+        }
+      #endif
+
       // ####### REGEN LIMIT: CHARGE CURRENT (CC) + BATTERY VOLTAGE (CV) #######
       // Acts only on braking commands (speed opposite to the direction of motion), after the input filters.
       // The brake limit is changed smoothly by an integrator, it is never switched on/off.
@@ -555,7 +599,7 @@ int main(void) {
         regenLimFixdt = CLAMP(regenLimFixdt, 0, MIN(brakeReq + REGEN_LIM_MARGIN, 1000) << 4);  // anti-windup
 
         uint8_t limiting = braking && (brakeReq > (regenLimFixdt >> 4) + 5);                   // the limit really cuts the requested brake
-        (void)limiting;
+        regenLimiting = limiting;
         if (braking) {
           int16_t brakeLim = (int16_t)(regenLimFixdt >> 4);
           speed = CLAMP(speed, -brakeLim, brakeLim);
@@ -775,7 +819,39 @@ int main(void) {
     #endif
 
     // ####### FEEDBACK SERIAL OUT #######
-    #if defined(FEEDBACK_SERIAL_USART2) || defined(FEEDBACK_SERIAL_USART3)
+    #if defined(KARTLINK_ENABLE) && defined(FEEDBACK_SERIAL_USART3)
+      if (main_loop_counter % 2 == 0 && __HAL_DMA_GET_COUNTER(huart3.hdmatx) == 0) {    // every 10 ms
+        static KartFeedback klFb;
+        uint8_t st = kl_state();
+        if ((st & KLS_ESTOP) && speedAvgAbs >= 10) { st |= KLS_ESTOP_BRAKING; }
+        if (klVlimActive)                          { st |= KLS_VLIM; }
+        #ifdef REGEN_ACTIVE
+        if (regenLimiting)                         { st |= KLS_REGEN_LIM; }
+        #ifdef REGEN_DISSIPATE_ENABLE
+        if (dissOn)                                { st |= KLS_DISSIPATE; }
+        #endif
+        #endif
+        if (enable)                                { st |= KLS_MOTORS_ON; }
+        klFb.start     = KL_START_FRAME;
+        klFb.speedR    = (int16_t)rtY_Right.n_mot;
+        klFb.speedL    = (int16_t)rtY_Left.n_mot;
+        klFb.batV      = (int16_t)batVoltageCalib;
+        klFb.temp      = (int16_t)board_temp_deg_c;
+        #ifdef REGEN_ACTIVE
+        klFb.iBat      = regenBatCurr;
+        #else
+        klFb.iBat      = dc_curr;
+        #endif
+        klFb.seqEcho   = kl_seqEcho();
+        klFb.state     = st;
+        klFb.cause     = kl_cause();
+        klFb.anomalies = kl_anomalies();
+        klFb.errL      = rtY_Left.z_errCode;
+        klFb.errR      = rtY_Right.z_errCode;
+        klFb.crc       = kl_crc16((const uint8_t *)&klFb, sizeof(klFb) - 2);
+        HAL_UART_Transmit_DMA(&huart3, (uint8_t *)&klFb, sizeof(klFb));
+      }
+    #elif defined(FEEDBACK_SERIAL_USART2) || defined(FEEDBACK_SERIAL_USART3)
       if (main_loop_counter % 2 == 0) {    // Send data periodically every 10 ms
         Feedback.start	        = (uint16_t)SERIAL_START_FRAME;
         Feedback.cmd1           = (int16_t)input1[inIdx].cmd;
@@ -839,6 +915,10 @@ int main(void) {
     } else if (rtY_Left.z_errCode || rtY_Right.z_errCode) {                                           // 1 beep (low pitch): Motor error, disable motors
       enable = 0;
       beepCount(1, 24, 1);
+    #ifdef KARTLINK_ENABLE
+    } else if (kl_estopActive()) {                                                                    // 6 beeps (low pitch): KartLink emergency stop latched
+      beepCount(6, 24, 1);
+    #endif
     } else if (timeoutFlgADC) {                                                                       // 2 beeps (low pitch): ADC timeout
       beepCount(2, 24, 1);
     } else if (timeoutFlgSerial) {                                                                    // 3 beeps (low pitch): Serial timeout

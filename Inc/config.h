@@ -364,6 +364,18 @@
    #define FEEDBACK_SERIAL_USART3      // right sensor board cable, disable if I2C (nunchuk or lcd) is used!
    #define FEEDBACK_CMDLED_IS_CURRENT  // Kart: feedback field cmdLed carries the battery current [A*100, int16, + discharge / - charge]
                                        // instead of sideboard LEDs (no sideboard on USART3). Read by the ESP for power telemetry.
+                                       // (only for the old EFeru frames, i.e. without KARTLINK_ENABLE)
+
+   // ---- KartLink v2: protocol matched with the ESP32 "Kart OS" >= 5.0 (see Inc/kartlink.h) ----
+   // 12-byte command with sequence number, flags (armed, emergency stop), speed limit and CRC16; 20-byte feedback.
+   // The old 8-byte EFeru command is NOT accepted any more: an old ESP firmware cannot drive this board.
+   #define KARTLINK_ENABLE
+   #define KL_GAP_MS            60     // [ms] no valid command for this long = 1 anomaly (the ESP sends every 20 ms)
+   #define KL_ESTOP_ANOMALIES   3      // anomalies in a row (missing / broken / out-of-sequence command) -> emergency stop
+   #define KL_RELEASE_FRAMES    100    // clean commands in a row before the emergency stop can be released (arm OFF -> ON, throttle 0)
+   #define KL_ESTOP_BRAKE       1000   // [cmd] emergency brake torque against the motion (1000 = I_MOT_MAX). Goes through the regen limiter.
+   #define KL_ESTOP_RAMP        50     // [cmd per 5 ms] rise of the emergency brake (0 -> 1000 in 100 ms)
+   #define KL_VLIM_DROP         5      // [rpm*16 per 5 ms] a lower speed limit is approached at ~60 rpm/s (~3 km/h per s)
 
   // #define DUAL_INPUTS                 //  UART*(Primary) + SIDEBOARD(Auxiliary). Uncomment this to use Dual-inputs
   #define PRI_INPUT1             3, -1000, 0, 1000, 0     // TYPE, MIN, MID, MAX, DEADBAND. See INPUT FORMAT section

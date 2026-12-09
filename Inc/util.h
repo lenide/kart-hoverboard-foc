@@ -34,6 +34,16 @@
       uint8_t  checksuml;
       uint8_t  checksumh;
     } SerialCommand;
+  #elif defined(KARTLINK_ENABLE)
+    typedef struct __attribute__((packed)) {   // KartLink v2, see kartlink.h
+      uint16_t  start;
+      int16_t   steer;
+      int16_t   speed;
+      uint8_t   seq;
+      uint8_t   flags;
+      uint16_t  vlimRpm;
+      uint16_t  checksum;
+    } SerialCommand;
   #else
     typedef struct{
       uint16_t  start;
