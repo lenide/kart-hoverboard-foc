@@ -6,7 +6,7 @@
   *   seq     : incremented by the ESP control loop for every frame (a frozen loop repeats it)
   *   flags   : KLF_ARMED (ESP is armed, otherwise the board forces 0 input),
   *             KLF_ESTOP (ESP requests the emergency stop, e.g. kill switch)
-  *   vlimRpm : speed limit in wheel rpm, 0 = off (applied through the controller's n_max)
+  *   vlimRpm : speed limit in wheel rpm, 0 = off (torque limiter in main.c, before the regen limiter)
   *   crc16   : CRC-16/CCITT-FALSE over the first 10 bytes
   *
   * Feedback board -> ESP, 20 bytes, every 10 ms:
@@ -35,7 +35,7 @@
 // Feedback state bits
 #define KLS_ESTOP           0x01    // emergency stop latched
 #define KLS_ESTOP_BRAKING   0x02    // ... and still braking (wheels turning)
-#define KLS_VLIM            0x04    // speed limit active (n_max below N_MOT_MAX)
+#define KLS_VLIM            0x04    // speed limit active
 #define KLS_REGEN_LIM       0x08    // regen limiter cuts the brake
 #define KLS_DISSIPATE       0x10    // dissipative braking active
 #define KLS_RELEASE_READY   0x20    // link clean long enough, waiting for arm OFF -> ON with throttle 0

@@ -157,7 +157,7 @@ int16_t left_dc_curr;            // global variable for Left DC Link current
 int16_t right_dc_curr;           // global variable for Right DC Link current
 int16_t dc_curr;                 // global variable for Total DC Link current 
 uint8_t brakePendulumLock;       // 1 = electric brake pendulum detected (wheel swinging on the stand), brake paused
-uint8_t klVlimActive;            // 1 = KartLink speed limit active (n_max below N_MOT_MAX)
+uint8_t klVlimActive;            // 1 = KartLink speed limit active (limit below N_MOT_MAX)
 int16_t cmdL;                    // global variable for Left Command
 int16_t cmdR;                    // global variable for Right Command 
 
@@ -513,20 +513,65 @@ int main(void) {
       #ifdef KARTLINK_ENABLE
         kl_tick();                                                  // watchdog: gap detection, latch, release
 
-        // Speed limit from the ESP through the controller's own speed protection (n_max, acts on the voltage in the
-        // motor interrupt). A lower limit that becomes active while faster is approached gently (KL_VLIM_DROP).
+        // Speed limit from the ESP. NOT through the controller's n_max: that brakes inside the motor interrupt and
+        // would bypass the regen limiter below (downhill with a full battery -> overcharge / BMS cut-off).
+        // Instead a limiter on the torque command here, BEFORE the regen limiter:
+        //  - drive torque in the direction of motion is capped by a PI controller on the measured speed
+        //    (P: full torque KL_VLIM_FULL_BELOW rpm below the limit, I: removes the droop uphill), with a short lead
+        //    on the acceleration against overshoot;
+        //  - faster than limit + KL_VLIM_BRAKE_START (e.g. downhill, also while coasting): brake against the motion,
+        //    rising gently. This brake goes through the regen limiter and the dissipative brake like any other
+        //    brake -> the battery is always protected; if it cannot take more, the kart may get faster than the limit.
+        //  - a stronger brake of the driver always wins; a lower limit is approached gently (KL_VLIM_DROP).
         {
-          static int32_t nMaxFix = (int32_t)N_MOT_MAX << 4;
+          static int32_t nLimFix   = (int32_t)N_MOT_MAX << 4;     // effective limit [rpm<<4]
+          static int32_t vlI       = 1000 << 8;                     // integrator, drive torque cap [cmd<<8]
+          static int32_t vlBrake   = 0;                             // limiter brake [cmd]
+          static int32_t vlBI      = 0;                             // brake integrator, holds the slope [cmd<<8]
+          static int32_t vlAcc     = 0;                             // filtered acceleration [rpm/s]
+          static int16_t vlPrevN   = 0;
           uint16_t vl  = kl_vlimRpm();
           int32_t  tgt = vl ? ((int32_t)CLAMP(vl, 20, N_MOT_MAX) << 4) : ((int32_t)N_MOT_MAX << 4);
-          if (tgt >= nMaxFix) {
-            nMaxFix = tgt;                                          // higher limit / off: immediately
+          if (tgt >= nLimFix) {
+            nLimFix = tgt;                                          // higher limit / off: immediately
           } else {
-            int32_t from = MIN(nMaxFix, MAX(tgt, (int32_t)speedAvgAbs << 4));   // never above the current speed
-            nMaxFix = MAX(tgt, from - KL_VLIM_DROP);
+            int32_t from = MIN(nLimFix, MAX(tgt, (int32_t)speedAvgAbs << 4));   // never above the current speed
+            nLimFix = MAX(tgt, from - KL_VLIM_DROP);
           }
-          rtP_Left.n_max = rtP_Right.n_max = (int16_t)nMaxFix;
-          klVlimActive = (nMaxFix < ((int32_t)N_MOT_MAX << 4));
+          klVlimActive = (nLimFix < ((int32_t)N_MOT_MAX << 4));
+
+          vlAcc  += (((int32_t)(speedAvgAbs - vlPrevN) * 200) - vlAcc) >> 4;   // derivative, tau ~ 80 ms
+          vlPrevN = speedAvgAbs;
+
+          if (klVlimActive && !kl_estopActive()) {
+            int32_t nLim = nLimFix >> 4;
+            int8_t  dir  = (speedAvgAbs >= 10) ? ((speedAvg > 0) ? 1 : -1) : ((speed > 0) ? 1 : ((speed < 0) ? -1 : 0));
+
+            // drive torque cap (PI on the predicted speed)
+            int32_t pred = speedAvgAbs + ((MAX(vlAcc, 0) * KL_VLIM_LEAD_MS) / 1000);
+            int32_t err  = nLim - pred;                                                 // [rpm] > 0: below the limit
+            vlI += (KL_VLIM_KI * err * 256) / 200;
+            vlI  = CLAMP(vlI, 0, 1000 << 8);
+            int32_t cap  = CLAMP((vlI >> 8) + (err * 1000) / KL_VLIM_FULL_BELOW, 0, 1000);
+
+            // over-speed brake: P above limit + KL_VLIM_BRAKE_START, I towards limit + KL_VLIM_BRAKE_START/2
+            // (the I part holds a slope, so downhill the kart settles just above the limit)
+            int32_t over = (int32_t)speedAvgAbs - nLim;                                   // [rpm]
+            vlBI += (KL_VLIM_KBI * (over - KL_VLIM_BRAKE_START / 2) * 256) / 200;
+            vlBI  = CLAMP(vlBI, 0, KL_VLIM_BRAKE_MAX << 8);
+            int32_t want = MIN(MAX(over - KL_VLIM_BRAKE_START, 0) * KL_VLIM_KB + (vlBI >> 8), KL_VLIM_BRAKE_MAX);
+            vlBrake = (want > vlBrake) ? MIN(want, vlBrake + KL_VLIM_BRAKE_RATE) : want;   // rise gently, drop at once
+            if (vlBrake > 0) { vlI -= vlI >> 5; }                                          // drive cap decays (tau ~160 ms) -> torque returns softly
+
+            if (dir != 0) {
+              int32_t along = (int32_t)speed * dir;                                        // > 0 drive, < 0 brake
+              if (along > cap) { along = cap; }
+              if (vlBrake > 0 && along > -vlBrake) { along = -vlBrake; }                   // the stronger brake wins
+              speed = (int16_t)(along * dir);
+            }
+          } else {
+            vlI = 1000 << 8;  vlBrake = 0;  vlBI = 0;
+          }
         }
 
         // Emergency stop: full brake against the motion, ramped in over KL_ESTOP_RAMP, faded out 60 -> 10 rpm,

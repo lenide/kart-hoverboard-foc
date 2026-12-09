@@ -376,6 +376,15 @@
    #define KL_ESTOP_BRAKE       1000   // [cmd] emergency brake torque against the motion (1000 = I_MOT_MAX). Goes through the regen limiter.
    #define KL_ESTOP_RAMP        50     // [cmd per 5 ms] rise of the emergency brake (0 -> 1000 in 100 ms)
    #define KL_VLIM_DROP         5      // [rpm*16 per 5 ms] a lower speed limit is approached at ~60 rpm/s (~3 km/h per s)
+   // Speed limiter (torque command, before the regen limiter; 1 rpm = 0.05 km/h with 267 mm wheels):
+   #define KL_VLIM_FULL_BELOW   50     // [rpm] full drive torque from this far below the limit (P part), ~2.5 km/h
+   #define KL_VLIM_KI           8      // [cmd per rpm and s] integrator: holds the limit exactly, also uphill
+   #define KL_VLIM_LEAD_MS      150    // [ms] lead on the acceleration: the torque is reduced earlier (less overshoot)
+   #define KL_VLIM_BRAKE_START  10     // [rpm] brake only above limit + this (~0.5 km/h); between: coasting
+   #define KL_VLIM_KB           15     // [cmd per rpm] brake strength above that (300 at ~1.5 km/h too fast)
+   #define KL_VLIM_KBI          40     // [cmd per rpm and s] brake integrator: holds a downhill slope at ~limit + 0.3 km/h
+   #define KL_VLIM_BRAKE_MAX    600    // [cmd] max. limiter brake (still limited by the regen limiter)
+   #define KL_VLIM_BRAKE_RATE   10     // [cmd per 5 ms] rise of the limiter brake (0 -> 600 in 0.3 s)
 
   // #define DUAL_INPUTS                 //  UART*(Primary) + SIDEBOARD(Auxiliary). Uncomment this to use Dual-inputs
   #define PRI_INPUT1             3, -1000, 0, 1000, 0     // TYPE, MIN, MID, MAX, DEADBAND. See INPUT FORMAT section
