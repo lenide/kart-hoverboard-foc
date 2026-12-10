@@ -344,7 +344,7 @@ void USART2_IRQHandler(void)
   /* USER CODE END USART2_IRQn 0 */
   HAL_UART_IRQHandler(&huart2);
   /* USER CODE BEGIN USART2_IRQn 1 */
-  if(RESET != __HAL_UART_GET_IT_SOURCE(&huart2, UART_IT_IDLE)) {  // Check for IDLE line interrupt
+  if(RESET != __HAL_UART_GET_IT_SOURCE(&huart2, UART_IT_IDLE) && RESET != __HAL_UART_GET_FLAG(&huart2, UART_FLAG_IDLE)) {  // Only on a real IDLE line (see USART3)
       __HAL_UART_CLEAR_IDLEFLAG(&huart2);                         // Clear IDLE line flag (otherwise it will continue to enter interrupt)
       usart2_rx_check();                                          // Check for data to process
   }
@@ -363,7 +363,11 @@ void USART3_IRQHandler(void)
   /* USER CODE END USART2_IRQn 0 */
   HAL_UART_IRQHandler(&huart3);
   /* USER CODE BEGIN USART2_IRQn 1 */
-  if(RESET != __HAL_UART_GET_IT_SOURCE(&huart3, UART_IT_IDLE)) {  // Check for IDLE line interrupt  
+  // Only on a real IDLE line (flag set), not on every USART3 interrupt: GET_IT_SOURCE only says the IDLE interrupt is
+  // ENABLED, so the original check also ran on the TX-complete interrupt of the feedback (every 10 ms). If that came
+  // while a command was being received, the command was cut in two -> lost (with KartLink: 2 bad chunks + sequence
+  // gap = 3 anomalies in a row = emergency stop as soon as the kart is armed).
+  if(RESET != __HAL_UART_GET_IT_SOURCE(&huart3, UART_IT_IDLE) && RESET != __HAL_UART_GET_FLAG(&huart3, UART_FLAG_IDLE)) {
       __HAL_UART_CLEAR_IDLEFLAG(&huart3);                         // Clear IDLE line flag (otherwise it will continue to enter interrupt)
       usart3_rx_check();                                          // Check for data to process
   }

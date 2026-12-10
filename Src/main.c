@@ -523,13 +523,46 @@ int main(void) {
         //    rising gently. This brake goes through the regen limiter and the dissipative brake like any other
         //    brake -> the battery is always protected; if it cannot take more, the kart may get faster than the limit.
         //  - a stronger brake of the driver always wins; a lower limit is approached gently (KL_VLIM_DROP).
+        //  - the P gain is scaled by the measured "acceleration per torque": a wheel in the air (stand) accelerates
+        //    ~70x faster than the kart and would oscillate with the kart gains (knocking brake pulses on the stand);
+        //  - the over-speed brake only engages if the kart does NOT slow down by itself with the drive torque cut
+        //    (downhill); a short overshoot on the flat just coasts off. Brake in and out are ramped.
         {
           static int32_t nLimFix   = (int32_t)N_MOT_MAX << 4;     // effective limit [rpm<<4]
           static int32_t vlI       = 1000 << 8;                     // integrator, drive torque cap [cmd<<8]
+          static int32_t vlCap     = 1000;                          // applied drive torque cap [cmd] (rises slowly)
           static int32_t vlBrake   = 0;                             // limiter brake [cmd]
           static int32_t vlBI      = 0;                             // brake integrator, holds the slope [cmd<<8]
-          static int32_t vlAcc     = 0;                             // filtered acceleration [rpm/s]
-          static int16_t vlPrevN   = 0;
+          static uint8_t vlBrakeOn = 0;                             // over-speed brake engaged
+          static uint8_t vlBrkCnt  = 0;                             // engage / release timers [5 ms]
+          static uint8_t vlRelCnt  = 0;
+          static int32_t vlNF      = 0;                             // filtered speed [rpm<<4], tau ~20 ms
+          static int32_t vlRing[KL_VLIM_ACC_N];                     // vlNF history for the acceleration
+          static uint8_t vlRi      = 0;
+          static int32_t vlAcc     = 0;                             // acceleration over KL_VLIM_ACC_N*5 ms [rpm/s]
+          static int32_t vlUF      = 0;                             // filtered drive torque along the motion [cmd]
+          static int32_t vlGain    = KL_VLIM_G_REF;                 // measured [rpm/s per 1000 cmd]
+          static uint8_t vlInit    = 0;
+
+          if (!vlInit) {
+            vlNF = (int32_t)speedAvgAbs << 4;
+            for (uint8_t i = 0; i < KL_VLIM_ACC_N; i++) { vlRing[i] = vlNF; }
+            vlInit = 1;
+          }
+          vlNF  += (((int32_t)speedAvgAbs << 4) - vlNF) >> 2;
+          int32_t accRaw = ((vlNF - vlRing[vlRi]) * (1000 / (5 * KL_VLIM_ACC_N))) >> 4;
+          vlRing[vlRi] = vlNF;
+          vlRi = (vlRi + 1 < KL_VLIM_ACC_N) ? (vlRi + 1) : 0;
+          vlAcc += (accRaw - vlAcc) >> 2;
+          int32_t nF = vlNF >> 4;
+          int8_t  dir = (speedAvgAbs >= 10) ? ((speedAvg > 0) ? 1 : -1) : ((speed > 0) ? 1 : ((speed < 0) ? -1 : 0));
+
+          // plant gain while clearly driving (learned all the time, also before the limit is reached)
+          if (vlUF >= 200 && vlAcc > 0) {
+            vlGain += ((vlAcc * 1000) / vlUF - vlGain) >> 4;
+          }
+          vlGain = MAX(vlGain, 1);
+
           uint16_t vl  = kl_vlimRpm();
           int32_t  tgt = vl ? ((int32_t)CLAMP(vl, 20, N_MOT_MAX) << 4) : ((int32_t)N_MOT_MAX << 4);
           if (tgt >= nLimFix) {
@@ -540,38 +573,48 @@ int main(void) {
           }
           klVlimActive = (nLimFix < ((int32_t)N_MOT_MAX << 4));
 
-          vlAcc  += (((int32_t)(speedAvgAbs - vlPrevN) * 200) - vlAcc) >> 4;   // derivative, tau ~ 80 ms
-          vlPrevN = speedAvgAbs;
-
           if (klVlimActive && !kl_estopActive()) {
             int32_t nLim = nLimFix >> 4;
-            int8_t  dir  = (speedAvgAbs >= 10) ? ((speedAvg > 0) ? 1 : -1) : ((speed > 0) ? 1 : ((speed < 0) ? -1 : 0));
+            int32_t sc   = CLAMP((KL_VLIM_G_REF * 256) / vlGain, 8, 256);                // 256 = kart, smaller = lighter / in the air
 
-            // drive torque cap (PI on the predicted speed)
-            int32_t pred = speedAvgAbs + ((MAX(vlAcc, 0) * KL_VLIM_LEAD_MS) / 1000);
+            // drive torque cap: PI on the predicted speed, P scaled by the plant gain
+            int32_t pred = nF + ((MAX(vlAcc, 0) * KL_VLIM_LEAD_MS) / 1000);
             int32_t err  = nLim - pred;                                                 // [rpm] > 0: below the limit
             vlI += (KL_VLIM_KI * err * 256) / 200;
             vlI  = CLAMP(vlI, 0, 1000 << 8);
-            int32_t cap  = CLAMP((vlI >> 8) + (err * 1000) / KL_VLIM_FULL_BELOW, 0, 1000);
+            int32_t capRaw = CLAMP((vlI >> 8) + (err * 1000 * sc) / (KL_VLIM_FULL_BELOW * 256), 0, 1000);
+            if (nF > nLim || err < -KL_VLIM_PRED_DECAY) { vlI -= vlI >> 4; }            // over / overshoot predicted: I down fast (tau ~80 ms)
+            vlCap = (capRaw <= vlCap) ? capRaw : MIN(capRaw, vlCap + KL_VLIM_CAP_RISE);  // down at once, up gently
 
-            // over-speed brake: P above limit + KL_VLIM_BRAKE_START, I towards limit + KL_VLIM_BRAKE_START/2
-            // (the I part holds a slope, so downhill the kart settles just above the limit)
-            int32_t over = (int32_t)speedAvgAbs - nLim;                                   // [rpm]
-            vlBI += (KL_VLIM_KBI * (over - KL_VLIM_BRAKE_START / 2) * 256) / 200;
-            vlBI  = CLAMP(vlBI, 0, KL_VLIM_BRAKE_MAX << 8);
-            int32_t want = MIN(MAX(over - KL_VLIM_BRAKE_START, 0) * KL_VLIM_KB + (vlBI >> 8), KL_VLIM_BRAKE_MAX);
-            vlBrake = (want > vlBrake) ? MIN(want, vlBrake + KL_VLIM_BRAKE_RATE) : want;   // rise gently, drop at once
-            if (vlBrake > 0) { vlI -= vlI >> 5; }                                          // drive cap decays (tau ~160 ms) -> torque returns softly
+            // over-speed brake: only if the speed does not drop by itself (downhill), after KL_VLIM_BRAKE_DELAY.
+            // P above limit + KL_VLIM_BRAKE_START, I towards limit + KL_VLIM_BRAKE_START/2 (holds the slope).
+            int32_t over = nF - nLim;                                                     // [rpm]
+            int32_t want = 0;
+            if (!vlBrakeOn) {
+              vlBrkCnt = (over > KL_VLIM_BRAKE_START && vlAcc > -KL_VLIM_COAST_DEC) ? (uint8_t)MIN(vlBrkCnt + 1, 255) : 0;
+              if (vlBrkCnt >= KL_VLIM_BRAKE_DELAY) { vlBrakeOn = 1;  vlRelCnt = 0; }
+            }
+            if (vlBrakeOn) {
+              vlBI += (KL_VLIM_KBI * (over - KL_VLIM_BRAKE_START / 2) * 256) / 200;
+              vlBI  = CLAMP(vlBI, 0, KL_VLIM_BRAKE_MAX << 8);
+              want  = CLAMP(MAX(over - KL_VLIM_BRAKE_START, 0) * KL_VLIM_KB + (vlBI >> 8), 0, KL_VLIM_BRAKE_MAX);
+              vlRelCnt = (want == 0) ? (uint8_t)MIN(vlRelCnt + 1, 255) : 0;
+              if (vlRelCnt >= KL_VLIM_BRAKE_REL) { vlBrakeOn = 0;  vlBI = 0;  vlBrkCnt = 0; }
+              vlCap = 0;  vlI = 0;                                                         // no drive while the limiter brakes
+            }
+            vlBrake = (want > vlBrake) ? MIN(want, vlBrake + KL_VLIM_BRAKE_RATE)            // ramped in AND out: no torque steps
+                                       : MAX(want, vlBrake - KL_VLIM_BRAKE_RATE);
 
             if (dir != 0) {
               int32_t along = (int32_t)speed * dir;                                        // > 0 drive, < 0 brake
-              if (along > cap) { along = cap; }
+              if (along > vlCap) { along = vlCap; }
               if (vlBrake > 0 && along > -vlBrake) { along = -vlBrake; }                   // the stronger brake wins
               speed = (int16_t)(along * dir);
             }
           } else {
-            vlI = 1000 << 8;  vlBrake = 0;  vlBI = 0;
+            vlI = 1000 << 8;  vlCap = 1000;  vlBrake = 0;  vlBI = 0;  vlBrakeOn = 0;  vlBrkCnt = 0;  vlRelCnt = 0;
           }
+          if (dir != 0) { vlUF += (MAX((int32_t)speed * dir, 0) - vlUF) >> 4; }          // applied drive torque, for vlGain
         }
 
         // Emergency stop: full brake against the motion, ramped in over KL_ESTOP_RAMP, faded out 60 -> 10 rpm,
