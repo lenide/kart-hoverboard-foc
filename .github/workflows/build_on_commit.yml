@@ -29,7 +29,6 @@ jobs:
         run: |
           mkdir -p out
           cp .pio/build/VARIANT_USART/firmware.bin out/hoverboard_VARIANT_USART.bin
-          cp .pio/build/VARIANT_USART/firmware.hex out/hoverboard_VARIANT_USART.hex
       - uses: actions/upload-artifact@v4
         with:
           name: board
@@ -48,7 +47,7 @@ jobs:
         run: |
           arduino-cli core update-index --additional-urls "$ESP32_URL"
           arduino-cli core install esp32:esp32@4.0.0 --additional-urls "$ESP32_URL"
-          arduino-cli lib install "WebSockets@2.7.3" "ArduinoJson@7.4.3" "NimBLE-Arduino@2.6.0"
+          arduino-cli lib install "WebSockets@2.7.2" "ArduinoJson@7.4.3" "NimBLE-Arduino@2.6.0"
       - name: Compile
         run: |
           arduino-cli compile -b esp32:esp32:esp32:PartitionScheme=min_spiffs \
