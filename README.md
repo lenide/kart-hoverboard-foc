@@ -1,4 +1,4 @@
-# Hoverboard Kart Â· LeTelemetryOS
+# Hoverboard Kart · LeTelemetryOS
 
 [![Build](https://github.com/lenide/kart-hoverboard-foc/actions/workflows/build_on_commit.yml/badge.svg)](https://github.com/lenide/kart-hoverboard-foc/actions/workflows/build_on_commit.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
@@ -9,8 +9,8 @@
 A go-kart built from hoverboard parts: the stock mainboard drives the two hub motors with field-oriented control, an ESP32 sits in between as the "brain", and your phone shows everything live.
 
 ```
-RadioMaster Pocket â”€â”€ELRSâ”€â”€â–¶ ER6 receiver â”€â”€CRSFâ”€â”€â–¶ ESP32 (LeTelemetryOS) â”€â”€KartLink v2â”€â”€â–¶ hoverboard mainboard â”€â”€â–¶ 2 hub motors
-                                                      â”‚            â”‚
+RadioMaster Pocket ──ELRS──▶ ER6 receiver ──CRSF──▶ ESP32 (LeTelemetryOS) ──KartLink v2──▶ hoverboard mainboard ──▶ 2 hub motors
+                                                      │            │
                                            phone (Wi-Fi, web UI)   phone (Bluetooth, Android app)
 ```
 
@@ -27,19 +27,19 @@ RadioMaster Pocket â”€â”€ELRSâ”€â”€â–¶ ER6 receiver â�
 | **LeTelemetryOS app**: settings and live telemetry over Bluetooth | `android/` | Android 8.0+ |
 
 ### Board firmware
-- ðŸ”— **KartLink v2**: a 12-byte command every 20 ms with CRC16 and sequence numbers. 3 bad frames in a row â†’ emergency stop with full brake (E09). Driving is only possible again after 100 clean frames and ARM off â†’ on.
-- ðŸ”‹ **Regen limiting**: braking current follows the battery voltage (41.0â€“41.8 V, max. 8 A), so a full battery doesn't make the BMS cut out mid-brake.
-- ðŸ”¥ **Dissipative braking**: when the battery can't take more energy, the brake energy is turned into heat in the motors (d-current).
-- ðŸ¢ **Speed limiter on the board**: limits torque based on the real wheel speed and brakes downhill through the regen limiter.
+- 🔗 **KartLink v2**: a 12-byte command every 20 ms with CRC16 and sequence numbers. 3 bad frames in a row → emergency stop with full brake (E09). Driving is only possible again after 100 clean frames and ARM off → on.
+- 🔋 **Regen limiting**: braking current follows the battery voltage (41.0–41.8 V, max. 8 A), so a full battery doesn't make the BMS cut out mid-brake.
+- 🔥 **Dissipative braking**: when the battery can't take more energy, the brake energy is turned into heat in the motors (d-current).
+- 🐢 **Speed limiter on the board**: limits torque based on the real wheel speed and brakes downhill through the regen limiter.
 
 ### LeTelemetryOS (ESP32)
-- ðŸ“¡ ELRS/CRSF input from the ER6, telemetry back to the radio (battery, speed)
-- â±ï¸ Control loop on its own CPU core, independent of Wi-Fi and Bluetooth
-- ðŸŒ Web UI over its own Wi-Fi: live data, channel mapping, profiles, diagnostics, terminal, logs, OTA updates
-- ðŸŽšï¸ **Profile library**: up to 12 named profiles, any of them on the 3 positions of the profile switch
-- ðŸ“ˆ **Ride logger**: every ride with a speed graph, average and top speed
-- ðŸ’¾ **Backup**: export and import all settings and profiles as JSON
-- ðŸš« Options that can't be used right now are **greyed out, with the reason shown below**
+- 📡 ELRS/CRSF input from the ER6, telemetry back to the radio (battery, speed)
+- ⏱️ Control loop on its own CPU core, independent of Wi-Fi and Bluetooth
+- 🌐 Web UI over its own Wi-Fi: live data, channel mapping, profiles, diagnostics, terminal, logs, OTA updates
+- 🎚️ **Profile library**: up to 12 named profiles, any of them on the 3 positions of the profile switch
+- 📈 **Ride logger**: every ride with a speed graph, average and top speed
+- 💾 **Backup**: export and import all settings and profiles as JSON
+- 🚫 Options that can't be used right now are **greyed out, with the reason shown below**
 
 ### Android app
 - Native app (Kotlin / Jetpack Compose), not a web app
@@ -52,15 +52,15 @@ RadioMaster Pocket â”€â”€ELRSâ”€â”€â–¶ ER6 receiver â�
 
 This is based on [EFeru's hoverboard-firmware-hack-FOC](https://github.com/EFeru/hoverboard-firmware-hack-FOC). Here's an honest comparison.
 
-### ðŸ‘ Advantages
+### 👍 Advantages
 - **Safer link**: the original USART protocol has a simple checksum and a timeout. KartLink adds CRC16, sequence numbers and a watchdog that brakes hard if the link starts to fail, not only when it stops completely.
 - **Braking with a full battery**: the original firmware always brakes with full regen, which can trip the BMS on a full battery and leave you without brakes. Here regen is limited by voltage and the rest is dissipated in the motors.
 - **Speed limit that still brakes properly**: the limiter works on torque instead of the speed-mode `n_max`, so downhill braking still goes through the regen limiter.
 - **USART receive fix**: the original interrupt handler could split incoming commands on every transmit interrupt. Fixed here.
 - **Complete system**: radio, telemetry, phone UI, app, profiles and ride logging are included, so no extra remote board is needed.
 
-### ðŸ‘Ž Disadvantages
-- **Only `VARIANT_USART` is maintained.** The other variants (ADC, PPM, PWM, Nunchuk, Hovercar, â€¦) are still in the code but are not tested with these changes. Use the original project for them.
+### 👎 Disadvantages
+- **Only `VARIANT_USART` is maintained.** The other variants (ADC, PPM, PWM, Nunchuk, Hovercar, …) are still in the code but are not tested with these changes. Use the original project for them.
 - **Needs the ESP32.** KartLink is not compatible with the original 8-byte protocol, so other remotes or sideboards won't talk to it. You can turn it off (`KARTLINK_ENABLE` in `Inc/config.h`) to get the original protocol back, but then the board-side speed limit is gone.
 - **Tested on one kart only**: one battery (10S), one set of motors (10" hub motors). Values like the regen voltage curve fit that setup and probably need changing for yours.
 - **Dissipative braking heats the motors.** Long downhill braking with a full battery makes them warm; keep an eye on it.
@@ -110,7 +110,7 @@ Or flash `hoverboard_VARIANT_USART.bin` from the release with the ST-Link tool. 
 ### App
 Open `LeTelemetryOS.apk` from the release on your phone. You have to allow installing apps from unknown sources. Tap **VERBINDEN** (connect; the app is in German) and pick your kart; after that it reconnects automatically.
 
-**Building it yourself:** put JDK 17, Gradle 8.11.1 and the Android SDK (platform 35, build tools 35) into `%USERPROFILE%\Android` (`jdk-17â€¦`, `gradle-8.11.1`, `sdk`), then run `android\build-apk.ps1`. The APK ends up in `android\app\build\outputs\apk\release\`.
+**Building it yourself:** put JDK 17, Gradle 8.11.1 and the Android SDK (platform 35, build tools 35) into `%USERPROFILE%\Android` (`jdk-17…`, `gradle-8.11.1`, `sdk`), then run `android\build-apk.ps1`. The APK ends up in `android\app\build\outputs\apk\release\`.
 
 ---
 
@@ -139,10 +139,10 @@ Open `LeTelemetryOS.apk` from the release on your phone. You have to allow insta
 
 | Direction | Content |
 |---|---|
-| ESP â†’ board, 12 bytes | `0xABCE`, steering, throttle, sequence, flags (ARMED, ESTOP), speed limit [rpm], CRC16-CCITT-FALSE |
-| Board â†’ ESP, 20 bytes | Speed L/R, battery voltage, temperature, battery current, sequence echo, state, E-stop cause, anomalies, errors L/R, CRC |
+| ESP → board, 12 bytes | `0xABCE`, steering, throttle, sequence, flags (ARMED, ESTOP), speed limit [rpm], CRC16-CCITT-FALSE |
+| Board → ESP, 20 bytes | Speed L/R, battery voltage, temperature, battery current, sequence echo, state, E-stop cause, anomalies, errors L/R, CRC |
 
-Both sides are kept in sync by hand (`Inc/kartlink.h` â†” the sketch). If you change one side, change the other.
+Both sides are kept in sync by hand (`Inc/kartlink.h` ↔ the sketch). If you change one side, change the other.
 
 ---
 
