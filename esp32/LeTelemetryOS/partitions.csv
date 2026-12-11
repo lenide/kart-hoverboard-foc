@@ -1,0 +1,11 @@
+# LeTelemetryOS: 2 x 1.75 MB app (OTA) + 384 KB LittleFS (settings, logs, rides). 4 MB flash.
+# The Arduino IDE uses this file automatically (it lies in the sketch folder). In the IDE choose
+# Tools -> Partition Scheme -> "Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS)" - only so that the size check
+# allows more than 1.2 MB; the table below is what is really flashed.
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x5000,
+otadata,  data, ota,     0xe000,   0x2000,
+app0,     app,  ota_0,   0x10000,  0x1C0000,
+app1,     app,  ota_1,   0x1D0000, 0x1C0000,
+spiffs,   data, spiffs,  0x390000, 0x60000,
+coredump, data, coredump,0x3F0000, 0x10000,

@@ -8,3 +8,12 @@ MDK-ARM/Objects/
 MDK-ARM/RTE/
 MDK-ARM/*.uvguix.*
 build/
+
+# Android / Arduino build output
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+.kotlin/
+esp32/**/build/
+.claude/
