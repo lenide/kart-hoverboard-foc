@@ -619,19 +619,55 @@ int main(void) {
 
         // Emergency stop: full brake against the motion, ramped in over KL_ESTOP_RAMP, faded out 60 -> 10 rpm,
         // no steering. Placed before the regen limiter, so the battery / BMS stay protected.
+        // Anti-pendulum (see KL_ESTOP_LEAD_MS): the brake direction is fixed when the E-stop starts and the brake ends
+        // for good near standstill. It never drives the wheel the other way. Re-armed only if the kart speeds up by
+        // itself with 0 torque (rolling downhill), then against that direction.
         {
-          static int16_t estopMag = 0;
+          static int16_t estopMag   = 0;
+          static int8_t  estopDir   = 0;                      // direction of motion braked against, 0 = brake finished
+          static uint8_t estopOn    = 0;                      // E-stop seen in the previous loop
+          static int16_t estopRing[KL_ESTOP_ACC_N];
+          static uint8_t estopRi    = 0;
+          static int16_t estopLast  = 0;
+          static uint8_t estopRearm = 0;
           if (kl_estopActive()) {
-            estopMag = MIN(estopMag + KL_ESTOP_RAMP, KL_ESTOP_BRAKE);
-            int16_t mag = (int16_t)(((int32_t)estopMag * speedBlend) >> 15);
-            if      (speedAvgAbs < 10) { speed = 0; }
-            else if (speedAvg > 0)     { speed = -mag; }
-            else                       { speed =  mag; }
+            if (!estopOn) {                                   // E-stop just latched
+              estopOn = 1;  estopMag = 0;  estopRi = 0;  estopRearm = 0;  estopLast = speedAvgAbs;
+              for (uint8_t i = 0; i < KL_ESTOP_ACC_N; i++) { estopRing[i] = speedAvg; }
+              estopDir = (speedAvg >= 10) ? 1 : ((speedAvg <= -10) ? -1 : 0);
+            }
+            int16_t old = estopRing[estopRi];
+            estopRing[estopRi] = speedAvg;
+            estopRi = (uint8_t)((estopRi + 1) % KL_ESTOP_ACC_N);
+            int32_t acc = (int32_t)(speedAvg - old) * (1000 / (5 * KL_ESTOP_ACC_N));        // [rpm/s]
+
+            if (estopDir != 0) {
+              int32_t along = (int32_t)speedAvg * estopDir;
+              int32_t pred  = along + (acc * estopDir * KL_ESTOP_LEAD_MS) / 1000;
+              if (along < 10 || (along < 60 && pred < 10)) {   // standstill reached (or will be within the lag)
+                estopDir = 0;  estopMag = 0;  estopRearm = 0;  estopLast = speedAvgAbs;
+              }
+            } else {
+              if (speedAvgAbs >= KL_ESTOP_REARM_RPM && speedAvgAbs > estopLast) {
+                if (estopRearm < 255) { estopRearm++; }
+              } else if (speedAvgAbs < estopLast || speedAvgAbs < KL_ESTOP_REARM_RPM) {
+                estopRearm = 0;
+              }
+              estopLast = speedAvgAbs;
+              if (estopRearm >= KL_ESTOP_REARM_MS / 5) { estopDir = (speedAvg > 0) ? 1 : -1;  estopRearm = 0; }
+            }
+
+            if (estopDir != 0) {
+              estopMag = MIN(estopMag + KL_ESTOP_RAMP, KL_ESTOP_BRAKE);
+              speed = (int16_t)(-estopDir * (((int32_t)estopMag * speedBlend) >> 15));
+            } else {
+              speed = 0;
+            }
             steer = 0;
             speedRateFixdt = (int16_t)(speed << 4);  speedFixdt = (int32_t)speed << 16;   // filters follow -> no jump on release
             steerRateFixdt = 0;                       steerFixdt = 0;
           } else {
-            estopMag = 0;
+            estopMag = 0;  estopOn = 0;  estopDir = 0;
           }
         }
       #endif

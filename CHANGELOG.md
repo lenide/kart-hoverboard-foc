@@ -2,6 +2,11 @@
 
 Versionsnummern gelten für das ganze Paket (Board-Firmware, LeTelemetryOS, App).
 
+## [Unreleased]
+
+### Behoben
+- Board: **Hartes Zittern der Räder nach einem ESP-Absturz.** Die KartLink-Notbremse bremste mit vollem Strom gegen die gemessene Drehrichtung, die bei niedriger Drehzahl bis zu 125 ms hinterherläuft. Ein leichtes Rad (auf dem Bock) wurde dadurch über null hinaus rückwärts getrieben und pendelte hin und her, solange die Notbremse eingerastet war. Jetzt wird die Bremsrichtung beim Auslösen festgelegt, die Bremse endet beim Stillstand endgültig und treibt das Rad nie in die Gegenrichtung. Rollt das Kart danach von selbst wieder an (bergab), bremst sie erneut. Simulation: Bock 61 → 1 Richtungswechsel, Kart unverändert.
+
 ## [5.1.0] - 2026-12-11
 
 ### Neu

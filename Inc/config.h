@@ -375,6 +375,14 @@
    #define KL_RELEASE_FRAMES    100    // clean commands in a row before the emergency stop can be released (arm OFF -> ON, throttle 0)
    #define KL_ESTOP_BRAKE       1000   // [cmd] emergency brake torque against the motion (1000 = I_MOT_MAX). Goes through the regen limiter.
    #define KL_ESTOP_RAMP        50     // [cmd per 5 ms] rise of the emergency brake (0 -> 1000 in 100 ms)
+   // Emergency brake anti-pendulum: the measured speed lags up to ~125 ms at low rpm, so a light wheel (stand) was braked
+   // past zero and driven backwards, then forwards again -> hard shaking while the E-stop stays latched (ESP crash).
+   // Now the brake only acts against the direction of motion seen when the E-stop started and ends for good below 10 rpm
+   // (below 60 rpm also when the speed is predicted to cross 10 rpm within KL_ESTOP_LEAD_MS).
+   #define KL_ESTOP_ACC_N       10     // [5 ms] window of the acceleration estimate (50 ms)
+   #define KL_ESTOP_LEAD_MS     100    // [ms] look-ahead of the end-of-brake prediction (~ speed measurement lag)
+   #define KL_ESTOP_REARM_RPM   30     // [rpm] brake again if the kart then speeds up BY ITSELF (0 torque) above this ...
+   #define KL_ESTOP_REARM_MS    50     // [ms] ... for this long (rolling downhill). The kick of our own brake slows down by friction.
    #define KL_VLIM_DROP         5      // [rpm*16 per 5 ms] a lower speed limit is approached at ~60 rpm/s (~3 km/h per s)
    // Speed limiter (torque command, before the regen limiter; 1 rpm = 0.05 km/h with 267 mm wheels):
    #define KL_VLIM_FULL_BELOW   50     // [rpm] full drive torque from this far below the limit (P part, kart), ~2.5 km/h
