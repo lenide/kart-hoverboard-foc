@@ -85,6 +85,8 @@ Oder die Datei `hoverboard_VARIANT_USART.bin` aus dem Release mit dem ST-Link-Pr
 ### App
 `LeTelemetryOS.apk` aus dem Release auf dem Handy öffnen. Die Installation aus unbekannten Quellen muss dafür erlaubt sein. In der App auf **VERBINDEN** tippen und das Kart wählen; danach verbindet sie sich automatisch neu.
 
+**Selbst bauen:** JDK 17, Gradle 8.11.1 und das Android-SDK (Plattform 35, Build-Tools 35) nach `%USERPROFILE%\Android` legen (`jdk-17…`, `gradle-8.11.1`, `sdk`), dann `android\build-apk.ps1` ausführen. Die APK landet in `android\app\build\outputs\apk\release\`.
+
 ---
 
 ## Bedienung

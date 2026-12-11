@@ -29,7 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BluetoothConnected
-import androidx.compose.material.icons.filled.BluetoothSearching
+import androidx.compose.material.icons.automirrored.filled.BluetoothSearching
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Terminal
@@ -256,7 +256,7 @@ private fun ConnectBar(a: MainActivity) {
             Icon(
                 when (st) {
                     BleLink.State.CONNECTED -> Icons.Filled.BluetoothConnected
-                    BleLink.State.SCANNING -> Icons.Filled.BluetoothSearching
+                    BleLink.State.SCANNING -> Icons.AutoMirrored.Filled.BluetoothSearching
                     else -> Icons.Filled.Bluetooth
                 },
                 contentDescription = null, tint = if (st == BleLink.State.CONNECTED) COk else CMuted,
