@@ -6,7 +6,7 @@
 #define ENABLE_CRSF_SPEED 1   // send speed to the radio as CRSF GPS frame (sensor "GSpd", km/h)
 
 #define FW_NAME    "LeTelemetryOS"
-#define FW_VERSION "5.1.0"
+#define FW_VERSION "5.1.1"
 
 #if !defined(ARDUINO_ARCH_ESP32)
 #error "LeTelemetryOS 5.x is for the ESP32 (board: ESP32 Dev Module / DOIT ESP32 DEVKIT V1). Use V4.4 for the ESP8266."
@@ -360,10 +360,13 @@ static void bleStart() {
   rx->setCallbacks(new BleRxCb());
   srv->start();                        // NimBLE 2.x: starts all services
   NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
-  adv->setName(FW_NAME);
-  adv->addServiceUUID(svc->getUUID());
+  // Order matters: flags + 128-bit UUID (3 + 18 bytes) fill the 31-byte advertisement, the name goes into
+  // the scan response. With the name first, NimBLE moved the UUID into the scan response - and many
+  // Android phones do not match a service-UUID scan filter there, so the app never found the kart.
   adv->enableScanResponse(true);
-  adv->start();
+  adv->addServiceUUID(svc->getUUID());
+  adv->setName(FW_NAME);
+  if (!adv->start()) klog("Bluetooth: advertising failed to start");
 }
 
 // One message + '\n', split into notifications of (MTU - 3) bytes. A notification that finds no free
@@ -633,7 +636,12 @@ struct ExtConfig {
   uint16_t logMaxKb     = 512;   // Obergrenze aller Logs [KB] (zusaetzlich max. 60 % des Dateisystems)
   uint8_t  logKeepDays  = 30;    // aelter als das -> loeschen (0 = nie; braucht die Uhrzeit vom Handy)
   uint8_t  logRideSec   = 2;     // Fahrdaten-Zeile alle x s (0 = nur Ereignisse)
+
+  // Developer options (appended in 5.1.1: an older, shorter /ext.bin is still read, these keep their defaults)
+  uint8_t  devPhoneDrive = 0;    // 1 = driving from the phone (web UI / app) allowed. Off by default: not safe enough
+  uint8_t  devPad[3]     = {0, 0, 0};
 } ext;
+#define EXT_SIZE_V51 offsetof(ExtConfig, devPhoneDrive)   // size of /ext.bin written by 5.1.0 and older
 
 // ============================================================================
 // PROFILE LIBRARY (/prof.bin): up to MAX_PROFILES profiles; slot[0..2] = profile of switch position 1..3.
@@ -2327,6 +2335,8 @@ static void sanitizeExt() {
   ext.logMaxKb   = constrain(ext.logMaxKb, (uint16_t)32, (uint16_t)2048);
   ext.logRideSec = constrain(ext.logRideSec, (uint8_t)0, (uint8_t)60);
   if (ext.apChannel < 1 || ext.apChannel > 13) ext.apChannel = 6;
+  ext.devPhoneDrive = ext.devPhoneDrive ? 1 : 0;
+  if (!ext.devPhoneDrive && cfg.ctrlSource == SRC_WEB) cfg.ctrlSource = SRC_RC;   // phone driving is a developer option
 }
 
 void loadConfig() {
@@ -2343,10 +2353,11 @@ void loadConfig() {
   }
   if (LittleFS.exists("/ext.bin")) {
     File f = LittleFS.open("/ext.bin", "r");
-    if (f && f.size() == sizeof(ExtConfig)) {
-      ExtConfig tmp;
-      size_t n = f.read((uint8_t *)&tmp, sizeof(ExtConfig));
-      if (n == sizeof(ExtConfig) && tmp.magic == EXT_MAGIC) {
+    size_t fs = f ? f.size() : 0;
+    if (f && (fs == sizeof(ExtConfig) || fs == EXT_SIZE_V51)) {
+      ExtConfig tmp;                                     // defaults for fields the older file does not have
+      size_t n = f.read((uint8_t *)&tmp, fs);
+      if (n == fs && tmp.magic == EXT_MAGIC) {
         ext = tmp;
       }
     }
@@ -2377,6 +2388,10 @@ void loadConfig() {
 // ============================================================================
 static void setControlSource(uint8_t s) {
   if (s > 1) return;
+  if (s == SRC_WEB && !ext.devPhoneDrive) {
+    klog("Phone driving is off - enable it in the developer options first");
+    return;
+  }
   cfg.ctrlSource        = s;
   state.webArmed        = false;
   state.webTimedOut     = false;
@@ -2561,6 +2576,7 @@ static void termHelp() {
   tprintf("  vlimoff (1 = all speed limits off)  vlimch (RC switch CH 1-16, 0 = none)");
   tprintf("  txpow (Wi-Fi dBm 5-20, live)  apch (1-13, reboot)");
   tprintf("  ssid pass apssid appass (reboot needed)");
+  tprintf("  devdrive (developer option: 1 = phone driving allowed, stand only!)");
   tprintf("  p1..p3 .spd .str .spd0 .str0 .expo .sexpo .ramp .rampd .rev .vlim(km/h, 0=off)  (profile in slot 1..3)");
 }
 
@@ -2601,6 +2617,8 @@ static bool termGet(const char *key) {
   return handleParam(key, NULL);
 }
 
+static void broadcastConfig();
+
 static void termSet(const char *key, const char *val) {
   if (!strcmp(key, "baud"))  { applyBaud((uint32_t)atol(val)); tprintf("baud = %lu", (unsigned long)cfg.stmBaud); return; }
   if (!strcmp(key, "proto")) { applyProtocol(atoi(val)); tprintf("proto = %u", cfg.protoMode); return; }
@@ -2613,6 +2631,14 @@ static void termSet(const char *key, const char *val) {
   if (!strcmp(key, "appass")) {
     if (strlen(val) < 8) { tprintf("Error: min. 8 characters"); return; }
     strlcpy(cfg.apPass, val, sizeof(cfg.apPass)); markConfigDirty(); tprintf("appass set - reboot needed"); return;
+  }
+  if (!strcmp(key, "devdrive")) {
+    if (isArmed()) { tprintf("Error: ARMED - disarm first"); return; }
+    ext.devPhoneDrive = (atoi(val) == 1) ? 1 : 0;
+    if (!ext.devPhoneDrive && cfg.ctrlSource == SRC_WEB) setControlSource(SRC_RC);
+    markConfigDirty(); broadcastConfig();
+    tprintf("devdrive = %u (phone driving %s)", ext.devPhoneDrive, ext.devPhoneDrive ? "allowed - stand only!" : "off");
+    return;
   }
   if (!strcmp(key, "crc") && isArmed()) { tprintf("Error: ARMED - disarm first"); return; }
   if (handleProfileKey(key, val)) return;
@@ -2655,6 +2681,21 @@ RTC_NOINIT_ATTR uint32_t rtcMagic;
 RTC_NOINIT_ATTR uint32_t rtcUptimeS;
 RTC_NOINIT_ATTR uint32_t rtcArmed;
 RTC_NOINIT_ATTR uint32_t rtcSpeed10;   // km/h * 10
+RTC_NOINIT_ATTR uint32_t rtcLoopMagic;  // CRASH_MAGIC when rtcLoopCount is valid
+RTC_NOINIT_ATTR uint32_t rtcLoopCount;  // crashes in a row, each within 30 s after boot
+
+// Safe mode: after 3 crashes in a row shortly after boot, start without Bluetooth and with low Wi-Fi power,
+// so the kart stays reachable over Wi-Fi (web page, 'crashlog') instead of rebooting every second.
+#define SAFE_MODE_CRASHES 3
+static bool safeMode = false;
+
+static void updateBootLoop(esp_reset_reason_t r) {
+  if (rtcLoopMagic != CRASH_MAGIC) { rtcLoopMagic = CRASH_MAGIC; rtcLoopCount = 0; }
+  bool early = (rtcMagic != CRASH_MAGIC) || rtcUptimeS < 30;   // no breadcrumb yet = died within 0.5 s
+  if (isCrashReset(r) && early) rtcLoopCount++;
+  else rtcLoopCount = 0;
+  safeMode = rtcLoopCount >= SAFE_MODE_CRASHES;
+}
 
 static void updateBreadcrumbs() {
   rtcUptimeS = millis() / 1000UL;
@@ -3054,7 +3095,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 
   <!-- ===================== DRIVE ===================== -->
   <div id="page-drive" class="page active">
-    <div class="card">
+    <div class="card" id="cardSrc" style="display:none">
       <div class="card-head">
         <span>CONTROL SOURCE</span>
         <span id="activeSrcLabel" class="mono" style="color:var(--accent)">MODE: RC</span>
@@ -3143,7 +3184,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       </div>
     </div>
 
-    <div class="card">
+    <div class="card" id="cardPad" style="display:none">
       <div class="card-head">
         <span>PHONE DIRECT CONTROL</span>
         <button id="btnWebArm" class="btn" onclick="toggleWebArm()">ENABLE: OFF</button>
@@ -3379,6 +3420,12 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       <div class="row"><span>Free heap / uptime</span><span class="mono" id="dSys">-- / --</span></div>
       <div class="row" id="rowUpd"><span>Update firmware via browser (.bin)</span><button class="btn" onclick="location.href='/update'">UPDATE</button></div>
       <div class="hint">Login: admin + AP password. In the Arduino IDE: Sketch &rarr; Export compiled binary.</div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span>DEVELOPER OPTIONS</span></div>
+      <div class="row" id="rowDev"><span>Drive with the phone (web UI / app)</span><input type="checkbox" id="devDrive" onchange="setDevDrive(this)"></div>
+      <div class="hint">&#9888; Not safe enough for normal use: Wi-Fi and Bluetooth can drop out or lag, and a phone has no real kill switch. Only for tests on a stand with the wheels in the air. When on, the DRIVE tab shows the control source and the touch pad.</div>
     </div>
 
     <div class="card">
@@ -3988,7 +4035,7 @@ function setNA(id, reason, noWhy) {
 function updateAvail() {
   if (!cfgCur) return;
   const c = cfgCur, armed = liveArmed;
-  const key = [proto, armed, liveBoard, liveSrc, liveRc, editIdx, slots.join(), profData.length, c.chProf, c.bidir, c.chLim].join('|');
+  const key = [proto, armed, liveBoard, liveSrc, liveRc, editIdx, slots.join(), profData.length, c.chProf, c.bidir, c.chLim, c.dev].join('|');
   if (key === lastAvailKey) return;
   lastAvailKey = key;
   const pr = proto >= 0 ? proto : c.proto;
@@ -4014,6 +4061,13 @@ function updateAvail() {
   setNA('rowRideClr', ARMED);
   setNA('btnReboot', ARMED, true);
 
+  // phone control: developer option, hidden unless switched on
+  const dev = c.dev === 1;
+  $('cardSrc').style.display = dev ? '' : 'none';
+  $('cardPad').style.display = dev ? '' : 'none';
+  $('devDrive').checked = dev;
+  setNA('rowDev', ARMED);
+  if (!dev && webArmed) disarmWeb();
   // phone control only in PHONE mode
   setNA('webPadContainer', liveSrc === 0 ? 'Control source is REMOTE - switch to PHONE (WEB UI) at the top to drive with the phone.' : '');
   setNA('btnWebArm', liveSrc === 0 ? 'x' : '', true);
@@ -4318,6 +4372,13 @@ function drawCurves() {
 
 /* ---------------- Control ---------------- */
 function setSource(s) { disarmWeb(); send(`SET_SRC:${s}`); }
+function setDevDrive(cb) {
+  if (cb.checked && !confirm('Allow driving with the phone?\n\nWi-Fi and Bluetooth can drop out or lag and the phone has no real kill switch. Use it only on a stand with the wheels in the air.')) {
+    cb.checked = false; return;
+  }
+  if (!cb.checked) disarmWeb();
+  send(`DEV_DRIVE:${cb.checked ? 1 : 0}`);
+}
 function setProfile(p) { send(`SET_PROF:${p}`); }
 
 function disarmWeb() {
@@ -4480,6 +4541,7 @@ static void sendRidesJson(uint8_t clientNum) {
 
 // Profile changes reach every client (another phone / the app may show the same list)
 static void broadcastProfiles() { profReqMask = 0xFF; }
+static void broadcastConfig()   { cfgReqMask  = 0xFF; }
 
 // 0 = not connected, 1 = busy, 2 = ready
 static uint8_t clientState(uint8_t i, size_t n) {
@@ -4700,7 +4762,7 @@ static size_t buildConfigJson(char *buf, size_t sz) {
     "\"wheel\":%u,\"vcal\":%.2f,\"strRed\":%u,\"trim\":%d,\"bWarn\":%u,\"bCut\":%u,\"bLimp\":%u,\"limMin\":%u,\"idle\":%u,"
     "\"proto\":%u,\"stmBaud\":%lu,\"crcMode\":%u,\"txMs\":%u,\"showErr\":%d,\"ignCrc\":%d,\"pauseTx\":%d,"
     "\"wSsid\":\"%s\",\"apSsid\":\"%s\",\"staIp\":\"%s\",\"txDbm\":%u,\"apCh\":%u,\"vlimOn\":%d,\"chVlim\":%u,"
-    "\"logKb\":%u,\"logDays\":%u,\"logSec\":%u,\"fw\":\"%s\",\"ble\":%d,\"armed\":%d}",
+    "\"logKb\":%u,\"logDays\":%u,\"logSec\":%u,\"fw\":\"%s\",\"ble\":%d,\"armed\":%d,\"dev\":%u,\"src\":%u}",
     cfg.autoSwitchRc ? 1 : 0, cfg.chThr, cfg.chSteer, cfg.chArm, cfg.chProfile, cfg.chBrake, cfg.chReverse,
     cfg.thrBidirectional ? 1 : 0, cfg.invThr ? 1 : 0, cfg.invSteer ? 1 : 0, cfg.invArm ? 1 : 0, cfg.deadzoneUs,
     ext.chKill, ext.chLimit, ext.chAux1, ext.chAux2, ext.aux1AutoArm ? 1 : 0, ext.aux1Inv ? 1 : 0, ext.aux2Inv ? 1 : 0,
@@ -4710,7 +4772,8 @@ static size_t buildConfigJson(char *buf, size_t sz) {
     cfg.ignoreChecksum ? 1 : 0, cfg.pauseTx ? 1 : 0,
     ssidEsc, apEsc, ip, ext.wifiTxDbm, ext.apChannel,
     ext.vlimOff ? 0 : 1, (ext.chVlimP1 >= 1 && ext.chVlimP1 <= 16) ? (unsigned)(ext.chVlimP1 - 1) : 255U,
-    ext.logMaxKb, ext.logKeepDays, ext.logRideSec, FW_VERSION, ENABLE_BLE, isArmed() ? 1 : 0
+    ext.logMaxKb, ext.logKeepDays, ext.logRideSec, FW_VERSION, ENABLE_BLE, isArmed() ? 1 : 0,
+    ext.devPhoneDrive, cfg.ctrlSource
   );
   return clampLen(n, sz);
 }
@@ -4952,8 +5015,8 @@ static void onWsEventLocked(uint8_t num, WStype_t type, uint8_t *payload, size_t
 
   if (strncmp(msg, "DRV:", 4) == 0) {
     int arm = 0, thr = 0, str = 0;
-    // Nur im Web-Modus akzeptieren - und nie vom Bluetooth-Handy (die App stellt nur ein, faehrt nicht)
-    if (num != BLE_CLIENT_ID && cfg.ctrlSource == SRC_WEB && sscanf(msg + 4, "%d,%d,%d", &arm, &thr, &str) == 3) {
+    // Only with the developer option on and the source set to PHONE (web UI or app over Bluetooth)
+    if (ext.devPhoneDrive && cfg.ctrlSource == SRC_WEB && sscanf(msg + 4, "%d,%d,%d", &arm, &thr, &str) == 3) {
       thr = constrain(thr, -1000, 1000);
       str = constrain(str, -1000, 1000);
       if (arm == 1) {
@@ -5031,6 +5094,18 @@ static void onWsEventLocked(uint8_t num, WStype_t type, uint8_t *payload, size_t
     execCommand(num, msg + 4);
   } else if (strncmp(msg, "SET_SRC:", 8) == 0) {
     setControlSource((uint8_t)atoi(msg + 8));
+    broadcastConfig();
+  } else if (strncmp(msg, "DEV_DRIVE:", 10) == 0) {
+    uint8_t on = (atoi(msg + 10) == 1) ? 1 : 0;
+    if (isArmed()) {
+      klog("Developer options: disarm first");
+    } else if (on != ext.devPhoneDrive) {
+      ext.devPhoneDrive = on;
+      if (!on && cfg.ctrlSource == SRC_WEB) setControlSource(SRC_RC);
+      markConfigDirty();
+      klog("Developer option phone driving: %s", on ? "ON - drive only on a stand, keep the kill switch at hand" : "off");
+    }
+    broadcastConfig();
   } else if (strncmp(msg, "SET_PROF:", 9) == 0) {
     int p = atoi(msg + 9);
     if (p >= 0 && p <= 2) {
@@ -5285,6 +5360,15 @@ static void bleService() {
     if (termClient == BLE_CLIENT_ID) termClient = -1;
     if (traceClient == BLE_CLIENT_ID) traceClient = -1;
     if (backlogClient == BLE_CLIENT_ID) backlogClient = -1;
+    if (state.webArmed && state.webOwner == (int8_t)BLE_CLIENT_ID) {
+      // the driving app is gone -> off at once, not only after the 350 ms timeout
+      state.webArmed    = false;
+      state.webTimedOut = true;
+      state.webThrRaw   = 0;
+      state.webSteerRaw = 0;
+      klog("Driving app disconnected - disarmed");
+    }
+    if (state.webOwner == (int8_t)BLE_CLIENT_ID) state.webOwner = -1;
     klog("Bluetooth app disconnected");
   }
   static char     line[BLE_RX_BUF];
@@ -5656,6 +5740,7 @@ void setup() {
   state.detectedCrcMode = (cfg.protoMode == PROTO_ROBO) ? 5 : (cfg.protoMode == PROTO_KART ? 4 : 1);
 
   esp_reset_reason_t rr = esp_reset_reason();
+  updateBootLoop(rr);                  // before appendCrashLog() consumes the breadcrumbs
   appendCrashLog(rr);
   plInit(isCrashReset(rr));            // log files: next number, RAM buffer, last lines before a crash
   rideInit();                          // ride logger: summaries of the stored rides
@@ -5674,7 +5759,7 @@ void setup() {
   WiFi.mode(useSta ? WIFI_AP_STA : WIFI_AP);
   WiFi.setSleep(false);
   WiFi.softAP(cfg.apSsid, cfg.apPass, ext.apChannel, 0, 4);
-  applyTxPower(ext.wifiTxDbm);
+  applyTxPower(safeMode ? 8 : ext.wifiTxDbm);
   if (useSta) {
     WiFi.setAutoReconnect(false);      // no endless channel scanning; the watchdog decides
     WiFi.begin(cfg.staSsid, cfg.staPass);
@@ -5702,12 +5787,14 @@ void setup() {
   // connections stay forever, occupy the client slots and block new connections.
   webSocket.enableHeartbeat(3000, 2500, 2);
 
-#if ENABLE_BLE
-  bleStart();                          // Bluetooth LE for the Android app (name = FW_NAME)
-#endif
+  // Bluetooth starts from loop() 2 s later: Wi-Fi and BLE calibrating their radios at the same moment
+  // draw the largest current peak of the whole boot (brownout risk on a weak 3.3 V supply).
 
   klog("Boot OK (ESP32, %s %s)  Reset: %s", FW_NAME, FW_VERSION, resetReasonName(rr));
   if (isCrashReset(rr)) klog("CRASH before this boot: %s - see 'crashlog'", resetReasonName(rr));
+  if (safeMode) klog("SAFE MODE: %lu crashes in a row right after boot - Bluetooth off, Wi-Fi 8 dBm. "
+                     "Check the 3.3 V supply, then 'crashlog'. Normal again after the next clean restart.",
+                     (unsigned long)rtcLoopCount);
   klog("Heap %u  Odometer %.1f km  Proto %u @ %lu baud", (unsigned)ESP.getFreeHeap(), ext.totalKm,
        cfg.protoMode, (unsigned long)cfg.stmBaud);
   klog("Log file %05lu.log, RAM buffer %u KB, %lu KB used", (unsigned long)plFileNo, (unsigned)(plBufSize / 1024),
@@ -5754,6 +5841,16 @@ void loop() {
     lastDbgTelMs = broadcastDebugTelemetry() ? now - 250 : now;
   }
 
+#if ENABLE_BLE
+  static bool bleUp = false;
+  if (!bleUp && !safeMode && now > 2000) {
+    bleUp = true;
+    bleStart();                        // Bluetooth LE for the Android app (name = FW_NAME)
+    klog("Bluetooth ready (%s)", FW_NAME);
+  }
+#endif
+  // 60 s without a crash: the boot-loop counter starts again from zero
+  if (rtcLoopCount && now > 60000) rtcLoopCount = 0;
   bleService();                        // Bluetooth app: received commands
   servicePendingReplies();
   flushOutput(false);

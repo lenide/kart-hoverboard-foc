@@ -2,18 +2,25 @@ package io.github.lenide.letelemetryos
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -24,8 +31,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,11 +42,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -48,7 +62,9 @@ private fun f1(v: Double) = String.format(Locale.US, "%.1f", v)
 private fun f2(v: Double) = String.format(Locale.US, "%.2f", v)
 private fun dur(s: Int): String = if (s >= 3600) String.format(Locale.US, "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
                                    else String.format(Locale.US, "%d:%02d", s / 60, s % 60)
-private fun date(ep: Long): String = if (ep <= 0) "ohne Uhrzeit" else SimpleDateFormat("dd.MM.yy HH:mm", Locale.GERMANY).format(Date(ep * 1000))
+private fun date(ep: Long): String = if (ep <= 0) tr("no clock", "ohne Uhrzeit")
+    else if (Lang.de) SimpleDateFormat("dd.MM.yy HH:mm", Locale.GERMANY).format(Date(ep * 1000))
+    else SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(ep * 1000))
 
 @Composable
 private fun Scroll(content: @Composable () -> Unit) {
@@ -62,8 +78,8 @@ private fun Scroll(content: @Composable () -> Unit) {
 fun Confirm(text: String, onYes: () -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        confirmButton = { TextButton(onClick = { onDismiss(); onYes() }) { Text("JA", color = CAccent) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("ABBRECHEN") } },
+        confirmButton = { TextButton(onClick = { onDismiss(); onYes() }) { Text(tr("YES", "JA"), color = CAccent) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("CANCEL", "ABBRECHEN")) } },
         text = { Text(text) },
     )
 }
@@ -76,40 +92,42 @@ fun LiveScreen(a: MainActivity) {
     val s = m.slow
     Scroll {
         Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Badge(if (f.rcOk) "ELRS ${f.lq}%" else "ELRS AUS", if (f.rcOk) COk else CAccent)
-            Badge(if (f.boardOk) "BOARD OK" else "BOARD WARTET", if (f.boardOk) COk else CAccent)
+            Badge(if (f.rcOk) "ELRS ${f.lq}%" else tr("ELRS OFF", "ELRS AUS"), if (f.rcOk) COk else CAccent)
+            Badge(if (f.boardOk) "BOARD OK" else tr("BOARD WAIT", "BOARD WARTET"), if (f.boardOk) COk else CAccent)
             val est = (f.boardState and 1) != 0
-            Badge(if (est) "NOTAUS" else if (f.kill) "KILL" else if (f.armed) "SCHARF" else "GESPERRT", if (est || f.kill || f.armed) CErr else CMuted)
-            Badge(if (f.src == 0) "FERNST." else "HANDY", CInfo)
+            Badge(if (est) tr("E-STOP", "NOTAUS") else if (f.kill) "KILL" else if (f.armed) tr("ARMED", "SCHARF") else tr("LOCKED", "GESPERRT"),
+                  if (est || f.kill || f.armed) CErr else CMuted)
+            Badge(if (f.src == 0) tr("REMOTE", "FERNST.") else tr("PHONE", "HANDY"), CInfo)
         }
         if (f.err > 0) {
-            Card("Fehler") {
-                Text(ERR_TEXT.getOrElse(f.err) { "E0${f.err}" }, color = CErr, fontWeight = FontWeight.Bold)
-                if (f.err == 9) Hint("Ursache: ${KL_CAUSE.getOrElse(f.boardCause) { "?" }}" +
-                        if ((f.boardState and 0x20) != 0) " - bereit: ARM aus -> an" else " - warte auf saubere Verbindung")
+            Card(tr("Error", "Fehler")) {
+                Text(errText(f.err), color = CErr, fontWeight = FontWeight.Bold)
+                if (f.err == 9) Hint(tr("Cause: ", "Ursache: ") + klCause(f.boardCause) +
+                        if ((f.boardState and 0x20) != 0) tr(" - ready: ARM off -> on", " - bereit: ARM aus -> an")
+                        else tr(" - waiting for a clean link", " - warte auf saubere Verbindung"))
             }
         }
-        Card("Geschwindigkeit") {
+        Card(tr("Speed", "Geschwindigkeit")) {
             Row(verticalAlignment = Alignment.Bottom) {
                 Text(f1(f.speed), fontSize = 56.sp, fontFamily = Mono, fontWeight = FontWeight.Bold, color = CText)
-                Text("  km/h   Spitze ${f1(s.peak)}", color = CMuted, fontSize = 13.sp, modifier = Modifier.padding(bottom = 12.dp))
+                Text("  km/h   " + tr("peak", "Spitze") + " ${f1(s.peak)}", color = CMuted, fontSize = 13.sp, modifier = Modifier.padding(bottom = 12.dp))
             }
             SpeedChart(m.liveSpeed.toList(), height = 110.dp)
-            Hint("Letzte 2 Minuten")
+            Hint(tr("Last 2 minutes", "Letzte 2 Minuten"))
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Kpi("AKKU", f2(f.volt), "${s.pct}% (MIN ${if (s.minV < 90) f1(s.minV) else "--"} V)", Modifier.weight(1f))
-            Kpi(if (s.proto == 0) "STROM" else "BOARD-TEMP", f1(f.x), if (s.proto == 0) "A" else "°C", Modifier.weight(1f))
+            Kpi(tr("BATTERY", "AKKU"), f2(f.volt), "${s.pct}% (MIN ${if (s.minV < 90) f1(s.minV) else "--"} V)", Modifier.weight(1f))
+            Kpi(if (s.proto == 0) tr("CURRENT", "STROM") else tr("BOARD TEMP", "BOARD-TEMP"), f1(f.x), if (s.proto == 0) "A" else "°C", Modifier.weight(1f))
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Kpi("LEISTUNG", "${f.watt.roundToInt()}", "W (SPITZE ${f1(s.peakA)} A)", Modifier.weight(1f))
+            Kpi(tr("POWER", "LEISTUNG"), "${f.watt.roundToInt()}", tr("W (PEAK ", "W (SPITZE ") + "${f1(s.peakA)} A)", Modifier.weight(1f))
             Kpi("ELRS", "${f.lq}%", "RSSI -${s.rssi} dBm", Modifier.weight(1f))
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Kpi("TRIP", f2(s.trip), "KM", Modifier.weight(1f))
-            Kpi("GESAMT", f1(s.odo), "KM", Modifier.weight(1f))
+            Kpi(tr("TOTAL", "GESAMT"), f1(s.odo), "KM", Modifier.weight(1f))
         }
-        Card("Profil") {
+        Card(tr("Profile", "Profil")) {
             val why = m.whySlotButtons
             Row(Modifier.fillMaxWidth().alpha(if (why == null) 1f else 0.4f), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (i in 0..2) {
@@ -123,26 +141,129 @@ fun LiveScreen(a: MainActivity) {
             }
             Why(why)
         }
-        Card("Tempolimit") {
+        Card(tr("Speed limit", "Tempolimit")) {
             val why = m.whySpeedLimit
             Row(Modifier.fillMaxWidth().alpha(if (why == null) 1f else 0.4f), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    if (!s.vlimGlobal) "AUS" else if (s.vlimKmh > 0) "AKTIV: ${s.vlimKmh} km/h" else "AN (dieses Profil ohne Limit)",
+                    if (!s.vlimGlobal) tr("OFF", "AUS") else if (s.vlimKmh > 0) tr("ACTIVE: ", "AKTIV: ") + "${s.vlimKmh} km/h"
+                    else tr("ON (this profile has no limit)", "AN (dieses Profil ohne Limit)"),
                     color = CAccent, fontFamily = Mono, modifier = Modifier.weight(1f)
                 )
                 Switch(checked = m.ci("vlimOn", 1) == 1, enabled = why == null, onCheckedChange = { a.send("VLIM_ON:${if (it) 1 else 0}"); a.send("GET_CFG") })
             }
             Why(why)
         }
-        Card("Licht & Status") {
+        Card(tr("Light & status", "Licht & Status")) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { a.send("AUX:1,2") }, modifier = Modifier.weight(1f)) { Text(if (f.aux1) "LICHT AN" else "LICHT AUS", color = if (f.aux1) CInfo else CText) }
+                OutlinedButton(onClick = { a.send("AUX:1,2") }, modifier = Modifier.weight(1f)) {
+                    Text(if (f.aux1) tr("LIGHT ON", "LICHT AN") else tr("LIGHT OFF", "LICHT AUS"), color = if (f.aux1) CInfo else CText)
+                }
                 OutlinedButton(onClick = { a.send("ACT:reset_trip") }, modifier = Modifier.weight(1f)) { Text("TRIP RESET", color = CText) }
             }
-            Text("Vorflug: " + PRE_NAMES.mapIndexed { i, n -> (if ((f.pre shr i) and 1 == 1) "✓ " else "✗ ") + n }.joinToString("  "),
+            Text(tr("Pre-flight: ", "Vorflug: ") + preNames().mapIndexed { i, n -> (if ((f.pre shr i) and 1 == 1) "✓ " else "✗ ") + n }.joinToString("  "),
                  color = CMuted, fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp))
-            Hint("Fahren per Handy geht nur ueber die Webseite (WLAN) - die App stellt ein und zeigt an.")
         }
+    }
+}
+
+// ============================================================ DRIVE (developer option)
+@Composable
+fun DriveScreen(a: MainActivity) {
+    val m = a.model
+    val f = m.fast
+    var enabled by remember { mutableStateOf(false) }
+    var thr by remember { mutableFloatStateOf(0f) }     // -1..1
+    var str by remember { mutableFloatStateOf(0f) }
+    val connected = a.linkState == BleLink.State.CONNECTED
+    val phoneSrc = f.src == 1
+    val why = when {
+        !connected -> tr("Not connected.", "Nicht verbunden.")
+        !m.devDrive -> tr("Phone driving is off on the kart (Setup -> Developer options).", "Fahren per Handy ist am Kart aus (Setup -> Entwickleroptionen).")
+        !phoneSrc -> tr("Control source is REMOTE - switch to PHONE above.", "Steuerquelle ist FERNSTEUERUNG - oben auf HANDY umschalten.")
+        else -> null
+    }
+    if (why != null && enabled) enabled = false
+
+    // Heartbeat: the ESP disarms if no command arrives for 350 ms. Skip a beat instead of queueing stale commands.
+    LaunchedEffect(enabled) {
+        if (!enabled) { if (connected) a.sendQuiet("DRV:0,0,0"); return@LaunchedEffect }
+        while (enabled) {
+            if (a.bleQueued() < 2) a.sendQuiet("DRV:1,${(thr * 1000).roundToInt()},${(str * 1000).roundToInt()}")
+            delay(100)
+        }
+    }
+    DisposableEffect(Unit) { onDispose { a.sendQuiet("DRV:0,0,0") } }   // leaving the tab always disarms
+    LaunchedEffect(a.paused) { if (a.paused) enabled = false }           // app in the background -> off
+
+    Scroll {
+        Card(tr("Developer option", "Entwickleroption")) {
+            Text(tr("⚠ Not safe enough for normal use. Bluetooth can drop out or lag and the phone has no real kill switch. " +
+                    "Only on a stand with the wheels in the air, keep the kill switch on the remote at hand.",
+                    "⚠ Nicht sicher genug fuer den normalen Betrieb. Bluetooth kann abbrechen oder verzoegern und das Handy hat keinen echten Notaus. " +
+                    "Nur aufgebockt mit Raedern in der Luft, Kill-Schalter an der Fernsteuerung griffbereit."),
+                 color = CAccent, fontSize = 12.sp, lineHeight = 16.sp)
+        }
+        Card(tr("Control source", "Steuerquelle")) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for ((i, label) in listOf(tr("REMOTE", "FERNSTEUERUNG"), tr("PHONE", "HANDY")).withIndex()) {
+                    val act = f.src == i
+                    Button(
+                        onClick = { enabled = false; a.send("SET_SRC:$i") }, modifier = Modifier.weight(1f),
+                        enabled = connected && m.devDrive && !f.armed,
+                        colors = ButtonDefaults.buttonColors(containerColor = if (act) CAccent else CSurface2, contentColor = if (act) Color(0xFF111111) else CText),
+                    ) { Text(label, fontSize = 12.sp) }
+                }
+            }
+            Why(if (f.armed && !enabled) m.whyArmed else null)
+        }
+        Card(tr("Drive", "Fahren"), right = {
+            Text(if (f.armed) tr("ARMED", "SCHARF") else tr("OFF", "AUS"), color = if (f.armed) CErr else CMuted, fontFamily = Mono, fontSize = 11.sp)
+        }) {
+            Button(
+                onClick = { if (enabled) enabled = false else if (why == null) { thr = 0f; str = 0f; enabled = true } },
+                enabled = why == null || enabled, modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = if (enabled) CErr else CSurface2, contentColor = CText),
+            ) { Text(if (enabled) tr("ENABLE: ON - tap to stop", "FREIGABE: AN - tippen zum Stoppen") else tr("ENABLE: OFF", "FREIGABE: AUS")) }
+            Why(why)
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.4f), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Pad(tr("THROTTLE", "GAS"), vertical = true, value = thr, active = enabled, modifier = Modifier.weight(1f)) { thr = it }
+                Pad(tr("STEERING", "LENKUNG"), vertical = false, value = str, active = enabled, modifier = Modifier.weight(1f)) { str = it }
+            }
+            Text(tr("Throttle", "Gas") + " ${(thr * 100).roundToInt()} %   " + tr("Steering", "Lenkung") + " ${(str * 100).roundToInt()} %   " +
+                 tr("Speed", "Tempo") + " ${f1(f.speed)} km/h", color = CMuted, fontSize = 11.sp, fontFamily = Mono, modifier = Modifier.padding(top = 8.dp))
+            Hint(tr("Release a pad and it springs back to zero. Leaving this tab, the app going to the background or a lost link disarms at once.",
+                    "Loslassen setzt das Feld auf null zurueck. Tab verlassen, App im Hintergrund oder Verbindungsabbruch entschaerfen sofort."))
+        }
+    }
+}
+
+/** Touch pad: drag along one axis, value -1..1, springs back to 0 on release. */
+@Composable
+private fun Pad(label: String, vertical: Boolean, value: Float, active: Boolean, modifier: Modifier, onValue: (Float) -> Unit) {
+    BoxWithConstraints(modifier.height(220.dp).clip(RoundedCornerShape(10.dp)).background(CSurface2)
+        .pointerInput(active, vertical) {
+            if (!active) return@pointerInput
+            detectDragGestures(
+                onDragStart = { },
+                onDragEnd = { onValue(0f) },
+                onDragCancel = { onValue(0f) },
+            ) { change, _ ->
+                val p = change.position
+                val v = if (vertical) 1f - 2f * (p.y / size.height) else 2f * (p.x / size.width) - 1f
+                onValue(v.coerceIn(-1f, 1f))
+                change.consume()
+            }
+        }
+    ) {
+        val d = LocalDensity.current
+        val wPx = with(d) { maxWidth.toPx() }
+        val hPx = with(d) { maxHeight.toPx() }
+        val knob = with(d) { 44.dp.toPx() }
+        val x = if (vertical) (wPx - knob) / 2 else (value + 1f) / 2f * (wPx - knob)
+        val y = if (vertical) (1f - value) / 2f * (hPx - knob) else (hPx - knob) / 2
+        Text(label, color = CMuted, fontSize = 11.sp, modifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp))
+        Box(Modifier.offset { IntOffset(x.roundToInt(), y.roundToInt()) }.size(44.dp).clip(CircleShape).background(if (active) CAccent else CMuted))
     }
 }
 
@@ -163,64 +284,68 @@ fun ProfilesScreen(a: MainActivity) {
     LaunchedEffect(m.profiles.size) { if (a.selectNewProfile && m.profiles.isNotEmpty()) { sel = m.profiles.size - 1; a.selectNewProfile = false } }
     val opts = m.profiles.mapIndexed { i, p -> "$i" to "#${i + 1} ${p.name}" }
     Scroll {
-        Card("Profilschalter") {
-            for (s in 0..2) PickRow("Stellung ${s + 1} (P${s + 1})", opts, m.slots[s].toString()) { a.send("PROF_SLOT:$s,$it") }
+        Card(tr("Profile switch", "Profilschalter")) {
+            for (s in 0..2) PickRow(tr("Position", "Stellung") + " ${s + 1} (P${s + 1})", opts, m.slots[s].toString()) { a.send("PROF_SLOT:$s,$it") }
             val ch = m.ci("chProf", 255)
-            Hint(if (ch == 255) "Kein Profilschalter zugewiesen - Stellung mit P1-P3 auf LIVE waehlen. Bis zu ${m.profMax} Profile."
-                 else "Bis zu ${m.profMax} Profile. Der Profilschalter (CH${ch + 1}) oder P1-P3 waehlen das hier zugewiesene Profil.")
+            Hint(if (ch == 255) tr("No profile switch assigned - pick the position with P1-P3 on LIVE. Up to ${m.profMax} profiles.",
+                                   "Kein Profilschalter zugewiesen - Stellung mit P1-P3 auf LIVE waehlen. Bis zu ${m.profMax} Profile.")
+                 else tr("Up to ${m.profMax} profiles. The profile switch (CH${ch + 1}) or P1-P3 select the profile assigned here.",
+                         "Bis zu ${m.profMax} Profile. Der Profilschalter (CH${ch + 1}) oder P1-P3 waehlen das hier zugewiesene Profil."))
         }
-        if (m.profiles.isEmpty()) { Card("Profile") { Hint("Noch keine Daten - mit dem Kart verbinden.") } } else ProfileEditor(a, form, sel, { sel = it }, { askDel = true })
+        if (m.profiles.isEmpty()) { Card(tr("Profiles", "Profile")) { Hint(tr("No data yet - connect to the kart.", "Noch keine Daten - mit dem Kart verbinden.")) } }
+        else ProfileEditor(a, form, sel, { sel = it }, { askDel = true })
     }
-    if (askDel) Confirm("Profil \"${m.profiles.getOrNull(sel)?.name}\" loeschen?", { a.send("PROF_DEL:$sel") }, { askDel = false })
+    if (askDel) Confirm(tr("Delete profile \"${m.profiles.getOrNull(sel)?.name}\"?", "Profil \"${m.profiles.getOrNull(sel)?.name}\" loeschen?"),
+                        { a.send("PROF_DEL:$sel") }, { askDel = false })
 }
 
 @Composable
 private fun ProfileEditor(a: MainActivity, form: Form, sel: Int, onSel: (Int) -> Unit, onDel: () -> Unit) {
     val m = a.model
     val opts = m.profiles.mapIndexed { i, p -> "$i" to "#${i + 1} ${p.name}" }
-    run {
-        Card("Profil bearbeiten") {
-            PickRow("Profil", opts, sel.toString()) { onSel(it.toInt()) }
-            NumRow("Name", form, "name", width = 170.dp, text = true)
-            NumRow("Gas: Startwert", form, "spd0")
-            NumRow("Gas: Endwert (Maximum)", form, "spd")
-            NumRow("Lenkung: Startwert", form, "str0")
-            NumRow("Lenkung: Endwert", form, "str")
-            NumRow("Gas-Expo (%)", form, "te")
-            NumRow("Lenk-Expo (%)", form, "se")
-            NumRow("Beschleunigung (Schritt/Zyklus)", form, "ru")
-            NumRow("Verzoegerung (Schritt/Zyklus)", form, "rd")
-            NumRow("Rueckwaerts max (% vom Endwert)", form, "rv")
-            NumRow("Tempolimit (km/h, 0 = aus)", form, "vl", why = m.whySpeedLimit)
-            Buttons(Act("SPEICHERN", true) {
-                val nm = form["name"].trim().replace(Regex("[|\"\\\\]"), "").take(15)
-                if (nm.isNotEmpty() && nm != m.profiles[sel].name) a.send("PROF_NAME:$sel|$nm")
-                a.send("SAVE_PROF:$sel,${form.i("spd")},${form.i("str")},${form.i("spd0")},${form.i("str0")},${form.i("te")},${form.i("se")},${form.i("ru")},${form.i("rd")},${form.i("rv")},${form.i("vl").coerceIn(0, 60)}")
-            })
-        }
-        Card("Bibliothek") {
-            val full = m.profiles.size >= m.profMax
-            val inSlot = m.slots.indexOf(sel)
-            val whyDel = if (m.profiles.size <= 1) "Das letzte Profil kann nicht geloescht werden."
-                         else if (inSlot >= 0) "Liegt auf Schalterstellung ${inSlot + 1} - dort zuerst ein anderes Profil zuweisen." else null
-            val whyNew = if (full) "Bibliothek voll (${m.profMax} Profile) - zuerst eins loeschen." else null
-            Buttons(
-                Act("NEU (KOPIE)", !full) { a.selectNewProfile = true; a.send("PROF_ADD:$sel") },
-                Act("LOESCHEN", whyDel == null) { onDel() },
-                primaryLast = false,
-            )
-            Why(whyNew); Why(whyDel)
-            Buttons(
-                Act("EXPORT", true) {
-                    val o = JSONObject().put("app", "LeTelemetryOS").put("kind", "profile")
-                        .put("profiles", org.json.JSONArray().put(m.profiles[sel].toJson()))
-                    a.saveFile("LeTelemetryOS_profile_${m.profiles[sel].name.replace(Regex("[^A-Za-z0-9_-]+"), "_")}.json", o.toString(2))
-                },
-                Act("IMPORT", !full) { a.pickImport(true) },
-                primaryLast = false,
-            )
-            Hint("Export speichert das gewaehlte Profil als Datei. Import fuegt die Profile einer Datei zur Bibliothek hinzu.")
-        }
+    Card(tr("Edit profile", "Profil bearbeiten")) {
+        PickRow(tr("Profile", "Profil"), opts, sel.toString()) { onSel(it.toInt()) }
+        NumRow("Name", form, "name", width = 170.dp, text = true)
+        NumRow(tr("Throttle: start value", "Gas: Startwert"), form, "spd0")
+        NumRow(tr("Throttle: end value (maximum)", "Gas: Endwert (Maximum)"), form, "spd")
+        NumRow(tr("Steering: start value", "Lenkung: Startwert"), form, "str0")
+        NumRow(tr("Steering: end value", "Lenkung: Endwert"), form, "str")
+        NumRow(tr("Throttle expo (%)", "Gas-Expo (%)"), form, "te")
+        NumRow(tr("Steering expo (%)", "Lenk-Expo (%)"), form, "se")
+        NumRow(tr("Acceleration (step/cycle)", "Beschleunigung (Schritt/Zyklus)"), form, "ru")
+        NumRow(tr("Deceleration (step/cycle)", "Verzoegerung (Schritt/Zyklus)"), form, "rd")
+        NumRow(tr("Reverse max (% of end value)", "Rueckwaerts max (% vom Endwert)"), form, "rv")
+        NumRow(tr("Speed limit (km/h, 0 = off)", "Tempolimit (km/h, 0 = aus)"), form, "vl", why = m.whySpeedLimit)
+        Buttons(Act(tr("SAVE", "SPEICHERN"), true) {
+            val nm = form["name"].trim().replace(Regex("[|\"\\\\]"), "").take(15)
+            if (nm.isNotEmpty() && nm != m.profiles[sel].name) a.send("PROF_NAME:$sel|$nm")
+            a.send("SAVE_PROF:$sel,${form.i("spd")},${form.i("str")},${form.i("spd0")},${form.i("str0")},${form.i("te")},${form.i("se")},${form.i("ru")},${form.i("rd")},${form.i("rv")},${form.i("vl").coerceIn(0, 60)}")
+        })
+    }
+    Card(tr("Library", "Bibliothek")) {
+        val full = m.profiles.size >= m.profMax
+        val inSlot = m.slots.indexOf(sel)
+        val whyDel = if (m.profiles.size <= 1) tr("The last profile cannot be deleted.", "Das letzte Profil kann nicht geloescht werden.")
+                     else if (inSlot >= 0) tr("Assigned to switch position ${inSlot + 1} - assign another profile there first.",
+                                              "Liegt auf Schalterstellung ${inSlot + 1} - dort zuerst ein anderes Profil zuweisen.") else null
+        val whyNew = if (full) tr("Library full (${m.profMax} profiles) - delete one first.", "Bibliothek voll (${m.profMax} Profile) - zuerst eins loeschen.") else null
+        Buttons(
+            Act(tr("NEW (COPY)", "NEU (KOPIE)"), !full) { a.selectNewProfile = true; a.send("PROF_ADD:$sel") },
+            Act(tr("DELETE", "LOESCHEN"), whyDel == null) { onDel() },
+            primaryLast = false,
+        )
+        Why(whyNew); Why(whyDel)
+        Buttons(
+            Act("EXPORT", true) {
+                val o = JSONObject().put("app", "LeTelemetryOS").put("kind", "profile")
+                    .put("profiles", org.json.JSONArray().put(m.profiles[sel].toJson()))
+                a.saveFile("LeTelemetryOS_profile_${m.profiles[sel].name.replace(Regex("[^A-Za-z0-9_-]+"), "_")}.json", o.toString(2))
+            },
+            Act("IMPORT", !full) { a.pickImport(true) },
+            primaryLast = false,
+        )
+        Hint(tr("Export saves the selected profile as a file. Import adds the profiles of a file to the library.",
+                "Export speichert das gewaehlte Profil als Datei. Import fuegt die Profile einer Datei zur Bibliothek hinzu."))
     }
 }
 
@@ -236,6 +361,8 @@ fun SetupScreen(a: MainActivity) {
     val m = a.model
     val form = remember { Form() }
     var askReboot by remember { mutableStateOf(false) }
+    var askDev by remember { mutableStateOf(false) }
+    var taps by remember { mutableIntStateOf(0) }
     LaunchedEffect(m.cfgVersion) {
         val c = m.cfg ?: return@LaunchedEffect
         form.load(c, RC_KEYS + EXT_KEYS + TUN_KEYS + UART_KEYS + OTHER_KEYS)
@@ -248,105 +375,148 @@ fun SetupScreen(a: MainActivity) {
         m.exportJson = null
         a.saveFile("LeTelemetryOS_settings.json", e.toString(2))
     }
-    if (m.cfg == null) { Scroll { Card("Setup") { Hint("Noch keine Daten - mit dem Kart verbinden.") } }; return }
     val armed = m.whyArmed
     Scroll {
-        Card("Fernsteuerung") {
-            BoolRow("Automatisch auf Fernsteuerung, wenn verbunden", form, "autoRc")
-            ChRow("Gas", form, "chThr", false)
-            ChRow("Lenkung", form, "chSteer", false)
-            ChRow("Motor-Freigabe (ARM)", form, "chArm", false)
-            ChRow("Profilschalter (3 Stufen)", form, "chProf", true)
-            ChRow("Bremse / Halten", form, "chBrake", true)
-            ChRow("Rueckwaertsschalter", form, "chRev", true, if (form.b("bidir")) "Gasmodus vor- und rueckwaerts: der Stick faehrt direkt rueckwaerts, kein Schalter noetig." else null)
-            PickRow("Gasmodus", listOf("0" to "Nur vorwaerts", "1" to "Vor + rueck"), if (form.b("bidir")) "1" else "0") { form["bidir"] = it }
-            BoolRow("Gas invertieren", form, "invThr")
-            BoolRow("Lenkung invertieren", form, "invStr")
-            BoolRow("ARM invertieren", form, "invArm")
-            NumRow("Totzone (µs)", form, "dead")
-            Buttons(Act("SPEICHERN", true) {
-                a.send("SAVE_RC:${form.bit("autoRc")},${form.i("chThr")},${form.i("chSteer")},${form.i("chArm")},${form.i("chProf")},${form.i("chBrake")},${form.i("chRev")},${form.bit("bidir")},${form.bit("invThr")},${form.bit("invStr")},${form.bit("invArm")},${form.i("dead")}")
-            })
+        Card("App") {
+            PickRow(tr("Language", "Sprache"), listOf("en" to "English", "de" to "Deutsch"), if (Lang.de) "de" else "en") { a.setLanguage(it == "de") }
+            Text(tr("Firmware ", "Firmware ") + m.cs("fw").ifEmpty { "?" } + "  ·  App ${a.appVersion}",
+                 color = CMuted, fontSize = 12.sp, fontFamily = Mono,
+                 modifier = Modifier.padding(top = 6.dp).clickable {
+                     if (a.devUnlocked) return@clickable
+                     taps++
+                     if (taps >= 7) { a.unlockDev(true); a.toast(tr("Developer options unlocked", "Entwickleroptionen freigeschaltet")) }
+                     else if (taps >= 4) a.toast(tr("${7 - taps} more taps for the developer options", "Noch ${7 - taps}x tippen fuer die Entwickleroptionen"))
+                 })
         }
-        Card("Sicherheit & Zusatz") {
-            ChRow("Kill-Schalter (Notaus)", form, "chKill", true)
-            ChRow("Speed-Limit (Poti)", form, "chLim", true)
-            ChRow("Tempolimit an/aus (Schalter)", form, "chVlim", true, m.whySpeedLimit)
-            ChRow("Aux 1: Licht", form, "chAux1", true)
-            ChRow("Aux 2: Hupe", form, "chAux2", true)
-            BoolRow("Licht automatisch an, wenn scharf", form, "a1Auto")
-            BoolRow("Aux 1 invertiert (aktiv LOW)", form, "a1Inv")
-            BoolRow("Aux 2 invertiert (aktiv LOW)", form, "a2Inv")
-            Buttons(Act("SPEICHERN", true) {
-                a.send("SAVE_EXT:${form.i("chKill")},${form.i("chLim")},${form.i("chAux1")},${form.i("chAux2")},${form.bit("a1Auto")},${form.bit("a1Inv")},${form.bit("a2Inv")},${form.i("chVlim")}")
-            })
-        }
-        Card("Fahrzeug & Akku") {
-            NumRow("Raddurchmesser (mm)", form, "wheel")
-            NumRow("Spannungs-Kalibrierung", form, "vcal")
-            NumRow("Lenkung bei Vollgas reduzieren (%)", form, "strRed")
-            NumRow("Lenk-Trimmung (µs)", form, "trim")
-            NumRow("Schonmodus unter (V)", form, "bWarn")
-            NumRow("Schonmodus-Leistung (%)", form, "bLimp")
-            NumRow("Fehler E06 unter (V)", form, "bCut")
-            NumRow("Speed-Limit Minimum am Poti (%)", form, "limMin", if (form.i("chLim", 255) == 255) "Kein Poti fuer das Speed-Limit zugewiesen (oben: Sicherheit & Zusatz)." else null)
-            NumRow("Auto-Sperre bei Leerlauf (min, 0 = aus)", form, "idle")
-            Buttons(Act("SPEICHERN", true) {
-                a.send("SAVE_TUN:${form.i("wheel")},${form["vcal"].replace(',', '.')},${form.i("strRed")},${form.i("trim")},${(form.d("bWarn") * 100).roundToInt()},${(form.d("bCut") * 100).roundToInt()},${form.i("bLimp")},${form.i("limMin")},${form.i("idle")}")
-            })
-        }
-        Card("Board-UART") {
-            val kl = form.i("proto") == 2
-            val fixed = armed ?: if (kl) "Bei KartLink v2 fest vorgegeben (eigene CRC16, Paket alle 20 ms, Board-Watchdog)." else null
-            PickRow("Protokoll", listOf("0" to "RoboDurden", "1" to "EFeru (original)", "2" to "KartLink v2"), form["proto"], armed) { form["proto"] = it }
-            PickRow("Baudrate", listOf("9600", "19200", "38400", "57600", "115200", "230400").map { it to it }, form["stmBaud"], armed) { form["stmBaud"] = it }
-            NumRow("Checksummen-Modus (0 = auto)", form, "crcMode", fixed)
-            NumRow("Sendeintervall (ms)", form, "txMs", fixed)
-            BoolRow("Checksummen ignorieren", form, "ignCrc", fixed)
-            BoolRow("Senden pausieren", form, "pauseTx", fixed)
-            Buttons(Act("SPEICHERN", armed == null) {
-                a.send("SAVE_UART:${form.i("stmBaud")},${form.i("txMs")},${form.bit("ignCrc")},${form.bit("pauseTx")},${form.i("crcMode")},${form.i("proto")}")
-                a.send("GET_CFG")
-            })
-            Why(armed)
-        }
-        Card("WLAN") {
-            NumRow("Eigenes Netz: Name", form, "apSsid", width = 170.dp, text = true)
-            NumRow("Eigenes Netz: Passwort (leer = gleich)", form, "apPass", width = 170.dp, password = true)
-            NumRow("Router: Name (leer = nur eigenes Netz)", form, "wSsid", width = 170.dp, text = true)
-            NumRow("Router: Passwort", form, "wPass", width = 170.dp, password = true)
-            NumRow("Kanal (1-13, nach Neustart)", form, "apCh")
-            NumRow("Sendeleistung dBm (5-20)", form, "txDbm")
-            Buttons(
-                Act("FUNK", true) { a.send("SAVE_RADIO:${form.i("apCh")},${form.i("txDbm")}") },
-                Act("EIGENES NETZ", true) { a.send("SAVE_AP:${form["apSsid"]}|${form["apPass"]}") },
-                Act("ROUTER", true) { a.send("SAVE_WIFI:${form["wSsid"]}|${form["wPass"]}") },
-                primaryLast = false,
-            )
-            Hint("Namen und Passwoerter gelten nach einem Neustart des ESP.")
-        }
-        Card("Logs") {
-            NumRow("Max. Groesse aller Logs (KB)", form, "logKb")
-            NumRow("Loeschen nach (Tage, 0 = nie)", form, "logDays")
-            NumRow("Fahrdaten alle (s, 0 = aus)", form, "logSec")
-            Buttons(Act("SPEICHERN", true) { a.send("SAVE_LOG:${form.i("logKb")},${form.i("logDays")},${form.i("logSec")}") })
-        }
-        Card("Sicherung") {
-            Buttons(
-                Act("EXPORT", true) { a.send("EXPORT") },
-                Act("IMPORT", armed == null) { a.pickImport(false) },
-                primaryLast = false,
-            )
-            Why(armed)
-            Hint("Alle Einstellungen und Profile als .json-Datei. WLAN-Namen und Passwoerter sind nicht enthalten. Import ersetzt alles.")
-        }
-        Card("System") {
-            Text("Firmware ${m.cs("fw").ifEmpty { "?" }}  ·  App ${a.appVersion}", color = CMuted, fontSize = 12.sp, fontFamily = Mono)
-            Buttons(Act("ESP NEU STARTEN", armed == null) { askReboot = true }, primaryLast = false)
-            Why(armed)
+        if (m.cfg == null) { Card("Setup") { Hint(tr("No data yet - connect to the kart.", "Noch keine Daten - mit dem Kart verbinden.")) } }
+        else SetupCards(a, form, armed) { askReboot = true }
+        if (a.devUnlocked) {
+            Card(tr("Developer options", "Entwickleroptionen")) {
+                val why = if (m.cfg == null) tr("Not connected.", "Nicht verbunden.") else armed
+                Row(Modifier.fillMaxWidth().alpha(if (why == null) 1f else 0.4f), verticalAlignment = Alignment.CenterVertically) {
+                    Text(tr("Drive with the phone", "Fahren per Handy"), color = CText, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                    Switch(checked = m.devDrive, enabled = why == null, onCheckedChange = { on ->
+                        if (on) askDev = true else { a.sendQuiet("DRV:0,0,0"); a.send("DEV_DRIVE:0") }
+                    })
+                }
+                Why(why)
+                Hint(tr("Not safe enough for normal use: Bluetooth and Wi-Fi can drop out or lag, and a phone has no real kill switch. " +
+                        "When on, a DRIVE tab appears (also on the web page). The setting is stored on the kart.",
+                        "Nicht sicher genug fuer den normalen Betrieb: Bluetooth und WLAN koennen abbrechen oder verzoegern, ein Handy hat keinen echten Notaus. " +
+                        "Wenn an, erscheint ein Tab FAHREN (auch auf der Webseite). Die Einstellung wird im Kart gespeichert."))
+                Buttons(Act(tr("HIDE DEVELOPER OPTIONS", "ENTWICKLEROPTIONEN AUSBLENDEN"), true) { a.unlockDev(false); taps = 0 }, primaryLast = false)
+            }
         }
     }
-    if (askReboot) Confirm("ESP jetzt neu starten?", { a.send("ACT:reboot") }, { askReboot = false })
+    if (askReboot) Confirm(tr("Restart the ESP now?", "ESP jetzt neu starten?"), { a.send("ACT:reboot") }, { askReboot = false })
+    if (askDev) Confirm(
+        tr("Allow driving with the phone?\n\nBluetooth and Wi-Fi can drop out or lag and the phone has no real kill switch. Use it only on a stand with the wheels in the air.",
+           "Fahren per Handy erlauben?\n\nBluetooth und WLAN koennen abbrechen oder verzoegern und das Handy hat keinen echten Notaus. Nur aufgebockt mit Raedern in der Luft benutzen."),
+        { a.send("DEV_DRIVE:1") }, { askDev = false })
+}
+
+@Composable
+private fun SetupCards(a: MainActivity, form: Form, armed: String?, onReboot: () -> Unit) {
+    val m = a.model
+    Card(tr("Remote control", "Fernsteuerung")) {
+        BoolRow(tr("Switch to the remote automatically when it connects", "Automatisch auf Fernsteuerung, wenn verbunden"), form, "autoRc")
+        ChRow(tr("Throttle", "Gas"), form, "chThr", false)
+        ChRow(tr("Steering", "Lenkung"), form, "chSteer", false)
+        ChRow(tr("Motor enable (ARM)", "Motor-Freigabe (ARM)"), form, "chArm", false)
+        ChRow(tr("Profile switch (3 positions)", "Profilschalter (3 Stufen)"), form, "chProf", true)
+        ChRow(tr("Brake / hold", "Bremse / Halten"), form, "chBrake", true)
+        ChRow(tr("Reverse switch", "Rueckwaertsschalter"), form, "chRev", true,
+              if (form.b("bidir")) tr("Throttle mode forward + reverse: the stick reverses directly, no switch needed.",
+                                      "Gasmodus vor- und rueckwaerts: der Stick faehrt direkt rueckwaerts, kein Schalter noetig.") else null)
+        PickRow(tr("Throttle mode", "Gasmodus"), listOf("0" to tr("Forward only", "Nur vorwaerts"), "1" to tr("Forward + reverse", "Vor + rueck")),
+                if (form.b("bidir")) "1" else "0") { form["bidir"] = it }
+        BoolRow(tr("Invert throttle", "Gas invertieren"), form, "invThr")
+        BoolRow(tr("Invert steering", "Lenkung invertieren"), form, "invStr")
+        BoolRow(tr("Invert ARM", "ARM invertieren"), form, "invArm")
+        NumRow(tr("Deadzone (µs)", "Totzone (µs)"), form, "dead")
+        Buttons(Act(tr("SAVE", "SPEICHERN"), true) {
+            a.send("SAVE_RC:${form.bit("autoRc")},${form.i("chThr")},${form.i("chSteer")},${form.i("chArm")},${form.i("chProf")},${form.i("chBrake")},${form.i("chRev")},${form.bit("bidir")},${form.bit("invThr")},${form.bit("invStr")},${form.bit("invArm")},${form.i("dead")}")
+        })
+    }
+    Card(tr("Safety & extras", "Sicherheit & Zusatz")) {
+        ChRow(tr("Kill switch (emergency stop)", "Kill-Schalter (Notaus)"), form, "chKill", true)
+        ChRow(tr("Speed limit (pot)", "Speed-Limit (Poti)"), form, "chLim", true)
+        ChRow(tr("Speed limit on/off (switch)", "Tempolimit an/aus (Schalter)"), form, "chVlim", true, m.whySpeedLimit)
+        ChRow(tr("Aux 1: light", "Aux 1: Licht"), form, "chAux1", true)
+        ChRow(tr("Aux 2: horn", "Aux 2: Hupe"), form, "chAux2", true)
+        BoolRow(tr("Light on automatically while armed", "Licht automatisch an, wenn scharf"), form, "a1Auto")
+        BoolRow(tr("Aux 1 inverted (active LOW)", "Aux 1 invertiert (aktiv LOW)"), form, "a1Inv")
+        BoolRow(tr("Aux 2 inverted (active LOW)", "Aux 2 invertiert (aktiv LOW)"), form, "a2Inv")
+        Buttons(Act(tr("SAVE", "SPEICHERN"), true) {
+            a.send("SAVE_EXT:${form.i("chKill")},${form.i("chLim")},${form.i("chAux1")},${form.i("chAux2")},${form.bit("a1Auto")},${form.bit("a1Inv")},${form.bit("a2Inv")},${form.i("chVlim")}")
+        })
+    }
+    Card(tr("Vehicle & battery", "Fahrzeug & Akku")) {
+        NumRow(tr("Wheel diameter (mm)", "Raddurchmesser (mm)"), form, "wheel")
+        NumRow(tr("Voltage calibration", "Spannungs-Kalibrierung"), form, "vcal")
+        NumRow(tr("Reduce steering at full throttle (%)", "Lenkung bei Vollgas reduzieren (%)"), form, "strRed")
+        NumRow(tr("Steering trim (µs)", "Lenk-Trimmung (µs)"), form, "trim")
+        NumRow(tr("Limp mode below (V)", "Schonmodus unter (V)"), form, "bWarn")
+        NumRow(tr("Limp mode power (%)", "Schonmodus-Leistung (%)"), form, "bLimp")
+        NumRow(tr("Error E06 below (V)", "Fehler E06 unter (V)"), form, "bCut")
+        NumRow(tr("Speed limit minimum on the pot (%)", "Speed-Limit Minimum am Poti (%)"), form, "limMin",
+               if (form.i("chLim", 255) == 255) tr("No speed-limit pot assigned (above: Safety & extras).", "Kein Poti fuer das Speed-Limit zugewiesen (oben: Sicherheit & Zusatz).") else null)
+        NumRow(tr("Auto-disarm when idle (min, 0 = off)", "Auto-Sperre bei Leerlauf (min, 0 = aus)"), form, "idle")
+        Buttons(Act(tr("SAVE", "SPEICHERN"), true) {
+            a.send("SAVE_TUN:${form.i("wheel")},${form["vcal"].replace(',', '.')},${form.i("strRed")},${form.i("trim")},${(form.d("bWarn") * 100).roundToInt()},${(form.d("bCut") * 100).roundToInt()},${form.i("bLimp")},${form.i("limMin")},${form.i("idle")}")
+        })
+    }
+    Card(tr("Board UART", "Board-UART")) {
+        val kl = form.i("proto") == 2
+        val fixed = armed ?: if (kl) tr("Fixed with KartLink v2 (own CRC16, a frame every 20 ms, board watchdog).",
+                                         "Bei KartLink v2 fest vorgegeben (eigene CRC16, Paket alle 20 ms, Board-Watchdog).") else null
+        PickRow(tr("Protocol", "Protokoll"), listOf("0" to "RoboDurden", "1" to tr("EFeru (original)", "EFeru (original)"), "2" to "KartLink v2"), form["proto"], armed) { form["proto"] = it }
+        PickRow("Baud", listOf("9600", "19200", "38400", "57600", "115200", "230400").map { it to it }, form["stmBaud"], armed) { form["stmBaud"] = it }
+        NumRow(tr("Checksum mode (0 = auto)", "Checksummen-Modus (0 = auto)"), form, "crcMode", fixed)
+        NumRow(tr("Send interval (ms)", "Sendeintervall (ms)"), form, "txMs", fixed)
+        BoolRow(tr("Ignore checksums", "Checksummen ignorieren"), form, "ignCrc", fixed)
+        BoolRow(tr("Pause sending", "Senden pausieren"), form, "pauseTx", fixed)
+        Buttons(Act(tr("SAVE", "SPEICHERN"), armed == null) {
+            a.send("SAVE_UART:${form.i("stmBaud")},${form.i("txMs")},${form.bit("ignCrc")},${form.bit("pauseTx")},${form.i("crcMode")},${form.i("proto")}")
+            a.send("GET_CFG")
+        })
+        Why(armed)
+    }
+    Card(tr("Wi-Fi", "WLAN")) {
+        NumRow(tr("Own network: name", "Eigenes Netz: Name"), form, "apSsid", width = 170.dp, text = true)
+        NumRow(tr("Own network: password (empty = keep)", "Eigenes Netz: Passwort (leer = gleich)"), form, "apPass", width = 170.dp, password = true)
+        NumRow(tr("Router: name (empty = own network only)", "Router: Name (leer = nur eigenes Netz)"), form, "wSsid", width = 170.dp, text = true)
+        NumRow(tr("Router: password", "Router: Passwort"), form, "wPass", width = 170.dp, password = true)
+        NumRow(tr("Channel (1-13, after restart)", "Kanal (1-13, nach Neustart)"), form, "apCh")
+        NumRow(tr("Transmit power dBm (5-20)", "Sendeleistung dBm (5-20)"), form, "txDbm")
+        Buttons(
+            Act(tr("RADIO", "FUNK"), true) { a.send("SAVE_RADIO:${form.i("apCh")},${form.i("txDbm")}") },
+            Act(tr("OWN NETWORK", "EIGENES NETZ"), true) { a.send("SAVE_AP:${form["apSsid"]}|${form["apPass"]}") },
+            Act("ROUTER", true) { a.send("SAVE_WIFI:${form["wSsid"]}|${form["wPass"]}") },
+            primaryLast = false,
+        )
+        Hint(tr("Names and passwords apply after the ESP restarts.", "Namen und Passwoerter gelten nach einem Neustart des ESP."))
+    }
+    Card("Logs") {
+        NumRow(tr("Max. size of all logs (KB)", "Max. Groesse aller Logs (KB)"), form, "logKb")
+        NumRow(tr("Delete after (days, 0 = never)", "Loeschen nach (Tage, 0 = nie)"), form, "logDays")
+        NumRow(tr("Ride data every (s, 0 = off)", "Fahrdaten alle (s, 0 = aus)"), form, "logSec")
+        Buttons(Act(tr("SAVE", "SPEICHERN"), true) { a.send("SAVE_LOG:${form.i("logKb")},${form.i("logDays")},${form.i("logSec")}") })
+    }
+    Card(tr("Backup", "Sicherung")) {
+        Buttons(
+            Act("EXPORT", true) { a.send("EXPORT") },
+            Act("IMPORT", armed == null) { a.pickImport(false) },
+            primaryLast = false,
+        )
+        Why(armed)
+        Hint(tr("All settings and profiles as a .json file. Wi-Fi names and passwords are not included. Import replaces everything.",
+                "Alle Einstellungen und Profile als .json-Datei. WLAN-Namen und Passwoerter sind nicht enthalten. Import ersetzt alles."))
+    }
+    Card("System") {
+        Buttons(Act(tr("RESTART ESP", "ESP NEU STARTEN"), armed == null) { onReboot() }, primaryLast = false)
+        Why(armed)
+    }
 }
 
 // ============================================================ RIDES
@@ -358,32 +528,35 @@ fun RidesScreen(a: MainActivity) {
     var askClear by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { a.send("RIDES_GET") }
     LaunchedEffect(s.rideCount, s.rideOn) { if (!s.rideOn && s.rideCount != m.rides.size) a.send("RIDES_GET") }
+    val inRide = tr("KM/H (MOVING)", "KM/H (IN FAHRT)")
     Scroll {
-        Card("Aktuelle Fahrt", right = { Text(if (s.rideOn) "FAEHRT" else "STEHT", color = if (s.rideOn) COk else CMuted, fontSize = 11.sp, fontFamily = Mono) }) {
+        Card(tr("Current ride", "Aktuelle Fahrt"), right = {
+            Text(if (s.rideOn) tr("RIDING", "FAEHRT") else tr("STOPPED", "STEHT"), color = if (s.rideOn) COk else CMuted, fontSize = 11.sp, fontFamily = Mono)
+        }) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Kpi("STRECKE", f2(s.rideDistM / 1000.0), "KM", Modifier.weight(1f))
-                Kpi("ZEIT", dur(s.rideDurS), "MIN", Modifier.weight(1f))
+                Kpi(tr("DISTANCE", "STRECKE"), f2(s.rideDistM / 1000.0), "KM", Modifier.weight(1f))
+                Kpi(tr("TIME", "ZEIT"), dur(s.rideDurS), "MIN", Modifier.weight(1f))
             }
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Kpi("SCHNITT", f1(s.rideAvg10 / 10.0), "KM/H (IN FAHRT)", Modifier.weight(1f))
+                Kpi(tr("AVERAGE", "SCHNITT"), f1(s.rideAvg10 / 10.0), inRide, Modifier.weight(1f))
                 Kpi("TOP", f1(s.rideTop10 / 10.0), "KM/H", Modifier.weight(1f))
             }
         }
-        Card("Alle Fahrten", right = { TextButton(onClick = { a.send("RIDES_GET") }) { Text("AKTUALISIEREN", fontSize = 11.sp) } }) {
+        Card(tr("All rides", "Alle Fahrten"), right = { TextButton(onClick = { a.send("RIDES_GET") }) { Text(tr("REFRESH", "AKTUALISIEREN"), fontSize = 11.sp) } }) {
             val mv = m.rides.sumOf { it.movS }
             val mm = m.rides.sumOf { it.distM }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Kpi("TOP ALLER ZEITEN", f1(s.allTop10 / 10.0), "KM/H", Modifier.weight(1f))
-                Kpi("SCHNITT", if (mv > 0) f1(mm.toDouble() / mv * 3.6) else "0.0", "KM/H (IN FAHRT)", Modifier.weight(1f))
+                Kpi(tr("ALL-TIME TOP", "TOP ALLER ZEITEN"), f1(s.allTop10 / 10.0), "KM/H", Modifier.weight(1f))
+                Kpi(tr("AVERAGE", "SCHNITT"), if (mv > 0) f1(mm.toDouble() / mv * 3.6) else "0.0", inRide, Modifier.weight(1f))
             }
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Kpi("FAHRTEN", "${m.rides.size}", "GESPEICHERT", Modifier.weight(1f))
-                Kpi("STRECKE", f1(m.ridesTotalM / 1000.0), "KM", Modifier.weight(1f))
+                Kpi(tr("RIDES", "FAHRTEN"), "${m.rides.size}", tr("SAVED", "GESPEICHERT"), Modifier.weight(1f))
+                Kpi(tr("DISTANCE", "STRECKE"), f1(m.ridesTotalM / 1000.0), "KM", Modifier.weight(1f))
             }
             Spacer(Modifier.height(8.dp))
-            if (m.rides.isEmpty()) Hint("Noch keine Fahrten - eine Fahrt wird nach dem Entschaerfen gespeichert (min. 30 m).")
+            if (m.rides.isEmpty()) Hint(tr("No rides yet - a ride is saved after disarming (min. 30 m).", "Noch keine Fahrten - eine Fahrt wird nach dem Entschaerfen gespeichert (min. 30 m)."))
             m.rides.forEach { r ->
                 Row(
                     Modifier.fillMaxWidth().background(if (r.id == sel) CSurface2 else Color.Transparent)
@@ -400,25 +573,26 @@ fun RidesScreen(a: MainActivity) {
         }
         val r = m.rides.firstOrNull { it.id == sel }
         if (r != null) {
-            Card("Fahrt #${r.id}") {
+            Card(tr("Ride", "Fahrt") + " #${r.id}") {
                 Text("${date(r.epoch)}  ·  ${f2(r.distM / 1000.0)} km  ·  ${dur(r.durS)}", color = CMuted, fontSize = 12.sp, fontFamily = Mono)
                 val t = m.trace
                 if (t != null && t.first == r.id) {
                     SpeedChart(t.second, r.avg10 / 10.0, r.top10 / 10.0, 170.dp)
-                    Text("— Geschwindigkeit   - - Schnitt ${f1(r.avg10 / 10.0)}   - - Top ${f1(r.top10 / 10.0)} km/h", color = CMuted, fontSize = 10.sp)
-                    if (t.second.isEmpty()) Hint("Fuer diese Fahrt ist kein Verlauf mehr gespeichert (nur die neuesten 20).")
+                    Text(tr("— speed   - - average ", "— Geschwindigkeit   - - Schnitt ") + f1(r.avg10 / 10.0) + "   - - Top ${f1(r.top10 / 10.0)} km/h", color = CMuted, fontSize = 10.sp)
+                    if (t.second.isEmpty()) Hint(tr("No trace is stored for this ride any more (only the latest 20).", "Fuer diese Fahrt ist kein Verlauf mehr gespeichert (nur die neuesten 20)."))
                 } else {
-                    Hint("Lade Verlauf ...")
+                    Hint(tr("Loading trace ...", "Lade Verlauf ..."))
                 }
             }
         }
-        Card("Speicher") {
-            Buttons(Act("ALLE LOESCHEN", m.whyArmed == null) { askClear = true }, primaryLast = false)
+        Card(tr("Storage", "Speicher")) {
+            Buttons(Act(tr("DELETE ALL", "ALLE LOESCHEN"), m.whyArmed == null) { askClear = true }, primaryLast = false)
             Why(m.whyArmed)
-            Hint("Fahrt = scharf bis entschaerft. Die neuesten 100 Fahrten behalten die Zusammenfassung, die neuesten 20 auch den Verlauf (bis 1 h).")
+            Hint(tr("Ride = armed until disarmed. The latest 100 rides keep their summary, the latest 20 also their trace (up to 1 h).",
+                    "Fahrt = scharf bis entschaerft. Die neuesten 100 Fahrten behalten die Zusammenfassung, die neuesten 20 auch den Verlauf (bis 1 h)."))
         }
     }
-    if (askClear) Confirm("ALLE gespeicherten Fahrten loeschen?", { a.send("RIDES_CLEAR"); sel = 0 }, { askClear = false })
+    if (askClear) Confirm(tr("Delete ALL saved rides?", "ALLE gespeicherten Fahrten loeschen?"), { a.send("RIDES_CLEAR"); sel = 0 }, { askClear = false })
 }
 
 // ============================================================ CONSOLE
@@ -446,13 +620,13 @@ fun ConsoleScreen(a: MainActivity) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
                 value = cmd, onValueChange = { cmd = it }, singleLine = true, modifier = Modifier.weight(1f),
-                placeholder = { Text("help = Befehle") }, textStyle = TextStyle(fontFamily = Mono, fontSize = 13.sp, color = CText),
+                placeholder = { Text(tr("help = commands", "help = Befehle")) }, textStyle = TextStyle(fontFamily = Mono, fontSize = 13.sp, color = CText),
             )
             Spacer(Modifier.padding(4.dp))
             Button(onClick = {
                 val c = cmd.trim()
                 if (c.isNotEmpty()) { m.addLog("> $c"); a.send("CMD:$c"); cmd = "" }
-            }, colors = ButtonDefaults.buttonColors(containerColor = CAccent, contentColor = Color(0xFF111111))) { Text("SENDEN") }
+            }, colors = ButtonDefaults.buttonColors(containerColor = CAccent, contentColor = Color(0xFF111111))) { Text(tr("SEND", "SENDEN")) }
         }
     }
 }

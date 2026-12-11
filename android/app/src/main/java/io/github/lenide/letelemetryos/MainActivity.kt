@@ -27,9 +27,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.BluetoothSearching
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BluetoothConnected
-import androidx.compose.material.icons.automirrored.filled.BluetoothSearching
+import androidx.compose.material.icons.filled.Gamepad
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Terminal
@@ -43,14 +44,12 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -61,7 +60,9 @@ class MainActivity : ComponentActivity() {
     val model = KartModel()
     private lateinit var ble: BleLink
     var linkState by mutableStateOf(BleLink.State.IDLE)
-    var linkMsg by mutableStateOf("Nicht verbunden")
+    var linkMsg by mutableStateOf("")
+    var paused by mutableStateOf(false)                     // app in the background: no driving commands
+    var devUnlocked by mutableStateOf(false)                // developer options shown in Setup (stored in the app)
     val found = mutableStateListOf<BleLink.Found>()
     var selectNewProfile = false
     var importConfirm by mutableStateOf<String?>(null)     // text of the confirmation dialog
@@ -80,6 +81,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Lang.de = prefs.getString("lang", "en") == "de"
+        devUnlocked = prefs.getBoolean("dev", false)
+        linkMsg = tr("Not connected", "Nicht verbunden")
         ble = BleLink(
             this,
             onLine = { model.handle(it) },
@@ -93,12 +97,24 @@ class MainActivity : ComponentActivity() {
         }
         openDoc = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) readImport(uri) }
         askPerms = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
-            if (res.values.all { it }) scan() else toast("Ohne Bluetooth-Berechtigung kann die App das Kart nicht finden.")
+            if (res.values.all { it }) scan()
+            else toast(tr("Without the Bluetooth permission the app cannot find the kart.", "Ohne Bluetooth-Berechtigung kann die App das Kart nicht finden."))
         }
         setContent { AppTheme { App(this) } }
         tick()
         // reconnect to the last kart automatically
         prefs.getString("last", null)?.let { last -> if (hasPerms() && ble.bluetoothOn) connect(last) }
+    }
+
+    override fun onPause() {
+        paused = true
+        ble.send("DRV:0,0,0")            // never keep driving from the background
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        paused = false
     }
 
     override fun onDestroy() {
@@ -139,7 +155,7 @@ class MainActivity : ComponentActivity() {
         if (!ble.bluetoothOn) {
             try {
                 startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
-            } catch (_: Exception) { toast("Bitte Bluetooth einschalten") }
+            } catch (_: Exception) { toast(tr("Please switch Bluetooth on", "Bitte Bluetooth einschalten")) }
             return
         }
         found.clear()
@@ -152,14 +168,33 @@ class MainActivity : ComponentActivity() {
     }
 
     fun disconnect() {
+        ble.send("DRV:0,0,0")
         prefs.edit().remove("last").apply()
         ble.disconnect()
     }
 
     fun send(cmd: String): Boolean {
         val ok = ble.send(cmd)
-        if (!ok && linkState != BleLink.State.CONNECTING) toast("Nicht verbunden")
+        if (!ok && linkState != BleLink.State.CONNECTING) toast(tr("Not connected", "Nicht verbunden"))
         return ok
+    }
+
+    /** Send without a toast (driving heartbeat). Drive commands are dropped while the app is in the background. */
+    fun sendQuiet(cmd: String): Boolean {
+        if (paused && cmd.startsWith("DRV:1")) return false
+        return ble.send(cmd)
+    }
+
+    fun bleQueued(): Int = ble.queued
+
+    fun setLanguage(de: Boolean) {
+        Lang.de = de
+        prefs.edit().putString("lang", if (de) "de" else "en").apply()
+    }
+
+    fun unlockDev(on: Boolean) {
+        devUnlocked = on
+        prefs.edit().putBoolean("dev", on).apply()
     }
 
     // ---------------- files ----------------
@@ -171,8 +206,8 @@ class MainActivity : ComponentActivity() {
     private fun writeUri(uri: Uri, text: String) {
         try {
             contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
-            toast("Gespeichert")
-        } catch (e: Exception) { toast("Speichern fehlgeschlagen: ${e.message}") }
+            toast(tr("Saved", "Gespeichert"))
+        } catch (e: Exception) { toast(tr("Saving failed: ", "Speichern fehlgeschlagen: ") + e.message) }
     }
 
     fun pickImport(profilesOnly: Boolean) {
@@ -183,16 +218,16 @@ class MainActivity : ComponentActivity() {
     private fun readImport(uri: Uri) {
         val o = try {
             JSONObject(contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: "")
-        } catch (_: Exception) { toast("Keine gueltige JSON-Datei"); return }
+        } catch (_: Exception) { toast(tr("Not a valid JSON file", "Keine gueltige JSON-Datei")); return }
         val app = o.optString("app")
-        if (app != "LeTelemetryOS" && app != "KART OS") { toast("Das ist keine LeTelemetryOS-Datei"); return }
+        if (app != "LeTelemetryOS" && app != "KART OS") { toast(tr("This is not a LeTelemetryOS file", "Das ist keine LeTelemetryOS-Datei")); return }
         pendingImport = o
         val profiles = o.optJSONArray("profiles")?.length() ?: 0
         importConfirm = if (importProfOnly || o.optString("kind") == "profile") {
-            if (profiles == 0) { toast("Die Datei enthaelt keine Profile"); return }
-            "$profiles Profil(e) zur Bibliothek hinzufuegen?"
+            if (profiles == 0) { toast(tr("The file contains no profiles", "Die Datei enthaelt keine Profile")); return }
+            tr("Add $profiles profile(s) to the library?", "$profiles Profil(e) zur Bibliothek hinzufuegen?")
         } else {
-            "ALLE Einstellungen und Profile durch diese Datei ersetzen?"
+            tr("Replace ALL settings and profiles with this file?", "ALLE Einstellungen und Profile durch diese Datei ersetzen?")
         }
     }
 
@@ -210,36 +245,40 @@ class MainActivity : ComponentActivity() {
     fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_SHORT).show()
 }
 
-private data class Tab(val title: String, val icon: ImageVector)
-
-private val TABS = listOf(
-    Tab("Live", Icons.Filled.Speed),
-    Tab("Profile", Icons.Filled.Tune),
-    Tab("Setup", Icons.Filled.Settings),
-    Tab("Fahrten", Icons.Filled.Timeline),
-    Tab("Konsole", Icons.Filled.Terminal),
-)
+private enum class Tab { LIVE, DRIVE, PROFILES, SETUP, RIDES, CONSOLE }
 
 @Composable
 fun App(a: MainActivity) {
-    var tab by remember { mutableIntStateOf(0) }
+    var tab by remember { mutableStateOf(Tab.LIVE) }
+    // The DRIVE tab exists only with the developer options unlocked in the app AND phone driving allowed on the kart
+    val showDrive = a.devUnlocked && a.model.devDrive && a.linkState == BleLink.State.CONNECTED
+    if (tab == Tab.DRIVE && !showDrive) tab = Tab.LIVE
+    val tabs = buildList {
+        add(Triple(Tab.LIVE, "Live", Icons.Filled.Speed))
+        if (showDrive) add(Triple(Tab.DRIVE, tr("Drive", "Fahren"), Icons.Filled.Gamepad))
+        add(Triple(Tab.PROFILES, tr("Profiles", "Profile"), Icons.Filled.Tune))
+        add(Triple(Tab.SETUP, "Setup", Icons.Filled.Settings))
+        add(Triple(Tab.RIDES, tr("Rides", "Fahrten"), Icons.Filled.Timeline))
+        add(Triple(Tab.CONSOLE, tr("Console", "Konsole"), Icons.Filled.Terminal))
+    }
     Column(Modifier.fillMaxSize().background(CBg).safeDrawingPadding()) {
         ConnectBar(a)
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (tab) {
-                0 -> LiveScreen(a)
-                1 -> ProfilesScreen(a)
-                2 -> SetupScreen(a)
-                3 -> RidesScreen(a)
-                else -> ConsoleScreen(a)
+                Tab.LIVE -> LiveScreen(a)
+                Tab.DRIVE -> DriveScreen(a)
+                Tab.PROFILES -> ProfilesScreen(a)
+                Tab.SETUP -> SetupScreen(a)
+                Tab.RIDES -> RidesScreen(a)
+                Tab.CONSOLE -> ConsoleScreen(a)
             }
         }
         NavigationBar(containerColor = CSurface) {
-            TABS.forEachIndexed { i, t ->
+            tabs.forEach { (t, title, icon) ->
                 NavigationBarItem(
-                    selected = tab == i, onClick = { tab = i },
-                    icon = { Icon(t.icon, contentDescription = t.title) },
-                    label = { Text(t.title, fontSize = 11.sp) },
+                    selected = tab == t, onClick = { tab = t },
+                    icon = { Icon(icon, contentDescription = title) },
+                    label = { Text(title, fontSize = 11.sp, maxLines = 1) },
                     colors = NavigationBarItemDefaults.colors(selectedIconColor = CAccent, selectedTextColor = CAccent, indicatorColor = CSurface2),
                 )
             }
@@ -267,9 +306,11 @@ private fun ConnectBar(a: MainActivity) {
                 Text(a.linkMsg, color = CMuted, fontSize = 11.sp)
             }
             if (st == BleLink.State.IDLE || st == BleLink.State.SCANNING) {
-                OutlinedButton(onClick = { a.scan() }) { Text(if (st == BleLink.State.SCANNING) "SUCHE ..." else "VERBINDEN", fontSize = 12.sp, color = CText) }
+                OutlinedButton(onClick = { a.scan() }) {
+                    Text(if (st == BleLink.State.SCANNING) tr("SEARCHING ...", "SUCHE ...") else tr("CONNECT", "VERBINDEN"), fontSize = 12.sp, color = CText)
+                }
             } else {
-                OutlinedButton(onClick = { a.disconnect() }) { Text("TRENNEN", fontSize = 12.sp, color = CText) }
+                OutlinedButton(onClick = { a.disconnect() }) { Text(tr("DISCONNECT", "TRENNEN"), fontSize = 12.sp, color = CText) }
             }
         }
         if (st != BleLink.State.CONNECTED) {

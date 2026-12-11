@@ -167,7 +167,7 @@ fun PickRow(label: String, options: List<Pair<String, String>>, value: String, w
 }
 
 fun channelOptions(optional: Boolean): List<Pair<String, String>> =
-    (if (optional) listOf("255" to "AUS") else emptyList()) + (0 until 16).map { "$it" to "CH ${it + 1}" }
+    (if (optional) listOf("255" to tr("OFF", "AUS")) else emptyList()) + (0 until 16).map { "$it" to "CH ${it + 1}" }
 
 @Composable
 fun ChRow(label: String, form: Form, key: String, optional: Boolean, why: String? = null) {

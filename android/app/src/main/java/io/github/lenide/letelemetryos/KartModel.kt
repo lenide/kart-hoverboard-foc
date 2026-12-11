@@ -37,21 +37,32 @@ data class Profile(val name: String, val v: List<Int>) {
 /** Ride summary: id, start (epoch s, 0 = unknown), metres, seconds, moving seconds, top/avg km/h * 10 */
 data class Ride(val id: Long, val epoch: Long, val distM: Int, val durS: Int, val movS: Int, val top10: Int, val avg10: Int, val samples: Int)
 
-val ERR_TEXT = listOf(
-    "Alles OK",
-    "E01: Board antwortet nicht",
-    "E02: Board-Checksummenfehler",
-    "E03: Handy-Verbindung verloren",
-    "E04: Funkverbindung verloren (Failsafe)",
-    "E05: ARM-Sperre (ARM aus / Gas nicht null / Kill)",
-    "E06: Akkuspannung zu niedrig",
-    "E07: Board zu heiss (>65 °C)",
-    "E08: Pin-Loopback-Test fehlgeschlagen",
-    "E09: Board-Notaus (Vollbremsung) - ARM aus -> an zum Loesen",
-)
-val KL_CAUSE = listOf("-", "Verbindungsluecke", "Kaputtes Paket", "Sequenzfehler", "Kill-Schalter")
-val PRE_NAMES = listOf("Funk", "Board", "Akku", "ARM aus", "Gas null", "Kill frei")
+fun errText(i: Int): String = when (i) {
+    0 -> tr("All OK", "Alles OK")
+    1 -> tr("E01: Board not responding", "E01: Board antwortet nicht")
+    2 -> tr("E02: Board checksum errors", "E02: Board-Checksummenfehler")
+    3 -> tr("E03: Phone link lost", "E03: Handy-Verbindung verloren")
+    4 -> tr("E04: Radio link lost (failsafe)", "E04: Funkverbindung verloren (Failsafe)")
+    5 -> tr("E05: ARM lock (ARM off / throttle not zero / kill)", "E05: ARM-Sperre (ARM aus / Gas nicht null / Kill)")
+    6 -> tr("E06: Battery voltage too low", "E06: Akkuspannung zu niedrig")
+    7 -> tr("E07: Board too hot (>65 °C)", "E07: Board zu heiss (>65 °C)")
+    8 -> tr("E08: Pin loopback test failed", "E08: Pin-Loopback-Test fehlgeschlagen")
+    9 -> tr("E09: Board emergency stop (full brake) - ARM off -> on to release", "E09: Board-Notaus (Vollbremsung) - ARM aus -> an zum Loesen")
+    else -> "E0$i"
+}
 
+fun klCause(i: Int): String = when (i) {
+    0 -> "-"
+    1 -> tr("Link gap", "Verbindungsluecke")
+    2 -> tr("Broken frame", "Kaputtes Paket")
+    3 -> tr("Sequence error", "Sequenzfehler")
+    4 -> tr("Kill switch", "Kill-Schalter")
+    else -> "?"
+}
+
+fun preNames(): List<String> = listOf(
+    tr("Radio", "Funk"), "Board", tr("Battery", "Akku"), tr("ARM off", "ARM aus"), tr("Throttle zero", "Gas null"), tr("Kill clear", "Kill frei"),
+)
 /** Everything the app knows about the kart. Compose reads the state objects directly. */
 class KartModel {
     var fast by mutableStateOf(Fast())
@@ -158,16 +169,18 @@ class KartModel {
 
     val proto: Int get() = if (slow.proto >= 0) slow.proto else ci("proto", 2)
     val kartLink: Boolean get() = proto == 2
+    /** developer option on the ESP: driving from the phone allowed */
+    val devDrive: Boolean get() = ci("dev", 0) == 1
 
     // ---------------- availability: null = available, otherwise the reason ----------------
-    val whyArmed: String? get() = if (fast.armed) "Nicht waehrend die Motoren scharf sind - erst entschaerfen." else null
+    val whyArmed: String? get() = if (fast.armed) tr("Not while the motors are armed - disarm first.", "Nicht waehrend die Motoren scharf sind - erst entschaerfen.") else null
     val whySpeedLimit: String? get() = if (!kartLink)
-        "Nur mit Protokoll KartLink v2 (Setup -> Board-UART). Die originale EFeru-/RoboDurden-Firmware kann die Geschwindigkeit nicht begrenzen." else null
-    val whyKartLinkFixed: String? get() = whyArmed ?: if (kartLink) "Bei KartLink v2 fest vorgegeben (eigene CRC16, Paket alle 20 ms)." else null
-    val whyLimMin: String? get() = if (ci("chLim", 255) == 255) "Kein Poti fuer das Speed-Limit zugewiesen (Setup -> Sicherheit)." else null
-    val whyReverse: String? get() = if (cb("bidir")) "Gasmodus vor- und rueckwaerts: der Stick faehrt direkt rueckwaerts, kein Schalter noetig." else null
+        tr("Only with protocol KartLink v2 (Setup -> Board UART). The original EFeru / RoboDurden firmware cannot limit the speed.", "Nur mit Protokoll KartLink v2 (Setup -> Board-UART). Die originale EFeru-/RoboDurden-Firmware kann die Geschwindigkeit nicht begrenzen.") else null
+    val whyKartLinkFixed: String? get() = whyArmed ?: if (kartLink) tr("Fixed with KartLink v2 (own CRC16, a frame every 20 ms).", "Bei KartLink v2 fest vorgegeben (eigene CRC16, Paket alle 20 ms).") else null
+    val whyLimMin: String? get() = if (ci("chLim", 255) == 255) tr("No speed-limit pot assigned (Setup -> Safety).", "Kein Poti fuer das Speed-Limit zugewiesen (Setup -> Sicherheit).") else null
+    val whyReverse: String? get() = if (cb("bidir")) tr("Throttle mode forward + reverse: the stick reverses directly, no switch needed.", "Gasmodus vor- und rueckwaerts: der Stick faehrt direkt rueckwaerts, kein Schalter noetig.") else null
     val whySlotButtons: String? get() {
         val ch = ci("chProf", 255)
-        return if (ch != 255 && fast.src == 0 && fast.rcOk) "Der Profilschalter an der Fernsteuerung (CH${ch + 1}) waehlt das Profil." else null
+        return if (ch != 255 && fast.src == 0 && fast.rcOk) tr("The profile switch on the remote (CH${ch + 1}) selects the profile.", "Der Profilschalter an der Fernsteuerung (CH${ch + 1}) waehlt das Profil.") else null
     }
 }

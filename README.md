@@ -44,7 +44,8 @@ RadioMaster Pocket ──ELRS──▶ ER6 receiver ──CRSF──▶ ESP32 (L
 ### Android app
 - Native app (Kotlin / Jetpack Compose), not a web app
 - Live view, profiles, all settings, rides with graphs, console, export and import
-- On purpose it **cannot drive** the kart: it configures and displays only.
+- English by default, German under Setup → App → Language
+- 🧪 **Driving from the phone is a hidden developer option** (app and web page), off by default. Bluetooth and Wi-Fi can drop out or lag and a phone has no real kill switch, so use it only on a stand with the wheels in the air. To unlock it in the app, tap the version line in Setup 7 times, then turn on "Drive with the phone".
 
 ---
 
@@ -108,7 +109,7 @@ Or flash `hoverboard_VARIANT_USART.bin` from the release with the ST-Link tool. 
 > **Coming from Kart OS 5.0?** The partition table changed. Flash once over USB; this formats the storage and **resets all settings**. Write them down first with `dump` in the terminal.
 
 ### App
-Open `LeTelemetryOS.apk` from the release on your phone. You have to allow installing apps from unknown sources. Tap **VERBINDEN** (connect; the app is in German) and pick your kart; after that it reconnects automatically.
+Open `LeTelemetryOS.apk` from the release on your phone. You have to allow installing apps from unknown sources. Tap **CONNECT** and pick your kart; after that it reconnects automatically.
 
 **Building it yourself:** put JDK 17, Gradle 8.11.1 and the Android SDK (platform 35, build tools 35) into `%USERPROFILE%\Android` (`jdk-17…`, `gradle-8.11.1`, `sdk`), then run `android\build-apk.ps1`. The APK ends up in `android\app\build\outputs\apk\release\`.
 

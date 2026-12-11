@@ -57,6 +57,9 @@ class BleLink(
 
     val bluetoothOn: Boolean get() = manager?.adapter?.isEnabled == true
 
+    /** Pieces still waiting to be written (driving: skip a command instead of queueing stale ones). */
+    val queued: Int get() = outQ.size + (if (writing) 1 else 0)
+
     private fun setState(s: State, msg: String) {
         state = s
         main.post { onState(s, msg) }
@@ -71,20 +74,25 @@ class BleLink(
         }
 
         override fun onScanFailed(errorCode: Int) {
-            setState(State.IDLE, "Scan fehlgeschlagen (Code $errorCode)")
+            setState(State.IDLE, tr("Scan failed (code $errorCode)", "Scan fehlgeschlagen (Code $errorCode)"))
         }
     }
 
     fun startScan() {
         val scanner = manager?.adapter?.bluetoothLeScanner ?: run {
-            setState(State.IDLE, "Bluetooth ist aus"); return
+            setState(State.IDLE, tr("Bluetooth is off", "Bluetooth ist aus")); return
         }
         stopScan()
-        val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(NUS)).build()
+        // Two filters (either one matches): the service UUID, and the name. Firmware 5.1.0 put the UUID into
+        // the scan response, where many phones do not match UUID filters - the name filter still finds it.
+        val filters = listOf(
+            ScanFilter.Builder().setServiceUuid(ParcelUuid(NUS)).build(),
+            ScanFilter.Builder().setDeviceName("LeTelemetryOS").build(),
+        )
         val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
-        scanner.startScan(listOf(filter), settings, scanCb)
-        setState(State.SCANNING, "Suche LeTelemetryOS ...")
-        main.postDelayed({ if (state == State.SCANNING) { stopScan(); setState(State.IDLE, "Suche beendet") } }, SCAN_MS)
+        scanner.startScan(filters, settings, scanCb)
+        setState(State.SCANNING, tr("Searching for LeTelemetryOS ...", "Suche LeTelemetryOS ..."))
+        main.postDelayed({ if (state == State.SCANNING) { stopScan(); setState(State.IDLE, tr("Search finished", "Suche beendet")) } }, SCAN_MS)
     }
 
     fun stopScan() {
@@ -97,14 +105,14 @@ class BleLink(
         closeGatt()
         wantAddress = address
         val dev: BluetoothDevice = manager?.adapter?.getRemoteDevice(address) ?: return
-        setState(State.CONNECTING, "Verbinde ...")
+        setState(State.CONNECTING, tr("Connecting ...", "Verbinde ..."))
         gatt = dev.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE)
     }
 
     fun disconnect() {
         wantAddress = null
         closeGatt()
-        setState(State.IDLE, "Getrennt")
+        setState(State.IDLE, tr("Disconnected", "Getrennt"))
     }
 
     private fun closeGatt() {
@@ -127,10 +135,10 @@ class BleLink(
                     val again = wantAddress
                     closeGatt()
                     if (again != null) {
-                        setState(State.CONNECTING, "Verbindung verloren - verbinde neu ...")
+                        setState(State.CONNECTING, tr("Connection lost - reconnecting ...", "Verbindung verloren - verbinde neu ..."))
                         main.postDelayed({ if (wantAddress == again) connect(again) }, 1500)
                     } else {
-                        setState(State.IDLE, "Getrennt")
+                        setState(State.IDLE, tr("Disconnected", "Getrennt"))
                     }
                 }
             }
@@ -146,7 +154,7 @@ class BleLink(
             val tx = svc?.getCharacteristic(TX)
             rxChar = svc?.getCharacteristic(RX)
             if (tx == null || rxChar == null) {
-                main.post { setState(State.IDLE, "Kein LeTelemetryOS-Dienst gefunden"); disconnect() }
+                main.post { setState(State.IDLE, tr("No LeTelemetryOS service found", "Kein LeTelemetryOS-Dienst gefunden")); disconnect() }
                 return
             }
             g.setCharacteristicNotification(tx, true)
@@ -162,7 +170,7 @@ class BleLink(
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
-            if (d.uuid == CCCD) setState(State.CONNECTED, "Verbunden (MTU $mtu)")
+            if (d.uuid == CCCD) setState(State.CONNECTED, tr("Connected (MTU $mtu)", "Verbunden (MTU $mtu)"))
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
