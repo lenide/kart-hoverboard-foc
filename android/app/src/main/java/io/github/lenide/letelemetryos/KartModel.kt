@@ -23,7 +23,7 @@ data class Slow(
     val rssi: Int = 0, val rpmL: Int = 0, val rpmR: Int = 0, val trip: Double = 0.0, val odo: Double = 0.0,
     val lim: Int = 100, val limp: Boolean = false, val vlimGlobal: Boolean = true, val vlimKmh: Int = 0,
     val rideOn: Boolean = false, val rideDistM: Int = 0, val rideDurS: Int = 0, val rideTop10: Int = 0,
-    val rideAvg10: Int = 0, val allTop10: Int = 0, val rideCount: Int = 0,
+    val rideAvg10: Int = 0, val allTop10: Int = 0, val rideCount: Int = 0, val rideStart: Long = 0,
 )
 
 /** One library profile: v = spd, str, spd0, str0, expo, sexpo, ramp, rampd, rev, vlim */
@@ -34,8 +34,8 @@ data class Profile(val name: String, val v: List<Int>) {
     }
 }
 
-/** Ride summary: id, start (epoch s, 0 = unknown), metres, seconds, moving seconds, top/avg km/h * 10 */
-data class Ride(val id: Long, val epoch: Long, val distM: Int, val durS: Int, val movS: Int, val top10: Int, val avg10: Int, val samples: Int)
+/** Ride summary: id, start (epoch s, 0 = unknown), metres, armed seconds, moving seconds, top/avg km/h * 10, name ("" = none) */
+data class Ride(val id: Long, val epoch: Long, val distM: Int, val durS: Int, val movS: Int, val top10: Int, val avg10: Int, val samples: Int, val name: String = "")
 
 fun errText(i: Int): String = when (i) {
     0 -> tr("All OK", "Alles OK")
@@ -86,6 +86,8 @@ class KartModel {
     var lastFastMs by mutableStateOf(0L)
     var exportJson: JSONObject? = null                 // set by an "export" reply, consumed by the UI
     var exportVersion by mutableIntStateOf(0)
+    var onFast: ((Fast) -> Unit)? = null              // hooks for the GPS recorder
+    var onSlow: ((Slow) -> Unit)? = null
 
     private var ridesAcc = ArrayList<Ride>()
     private var traceAcc = ArrayList<Double>()
@@ -113,6 +115,7 @@ class KartModel {
                     boardState = d.optInt("bs"), boardCause = d.optInt("bc"), boardAnom = d.optInt("ba"),
                 )
                 lastFastMs = System.currentTimeMillis()
+                onFast?.invoke(fast)
             }
             "s" -> {
                 slow = Slow(
@@ -123,8 +126,9 @@ class KartModel {
                     vlimGlobal = d.optInt("vg", 1) == 1, vlimKmh = d.optInt("vl"),
                     rideOn = d.optInt("ro") == 1, rideDistM = d.optInt("rd"), rideDurS = d.optInt("rs"),
                     rideTop10 = d.optInt("rt"), rideAvg10 = d.optInt("ra"), allTop10 = d.optInt("at"),
-                    rideCount = d.optInt("rn"),
+                    rideCount = d.optInt("rn"), rideStart = d.optLong("rst"),
                 )
+                onSlow?.invoke(slow)
             }
             "cfg" -> { cfg = d; cfgVersion++ }
             "prof" -> {
@@ -143,7 +147,7 @@ class KartModel {
                 val r = d.optJSONArray("r") ?: JSONArray()
                 for (i in 0 until r.length()) {
                     val a = r.getJSONArray(i)
-                    ridesAcc.add(Ride(a.optLong(0), a.optLong(1), a.optInt(2), a.optInt(3), a.optInt(4), a.optInt(5), a.optInt(6), a.optInt(7)))
+                    ridesAcc.add(Ride(a.optLong(0), a.optLong(1), a.optInt(2), a.optInt(3), a.optInt(4), a.optInt(5), a.optInt(6), a.optInt(7), a.optString(10, "")))
                 }
                 rides = ArrayList(ridesAcc)
                 ridesTotalM = d.optLong("tm")

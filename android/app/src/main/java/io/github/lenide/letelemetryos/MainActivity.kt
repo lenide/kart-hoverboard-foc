@@ -59,6 +59,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
+import org.osmdroid.config.Configuration
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     val model = KartModel()
@@ -74,6 +76,14 @@ class MainActivity : ComponentActivity() {
         try { packageManager.getPackageInfo(packageName, 0).versionName ?: "?" } catch (_: Exception) { "?" }
     }
 
+    lateinit var tracks: TrackStore                          // rides with GPS route, stored in the app
+    lateinit var rec: GpsRecorder
+    var gpsEnabled by mutableStateOf(true)                  // record the phone GPS route of each ride
+    private var svcOn = false
+    private var connectedAtMs = 0L
+    private lateinit var askLoc: ActivityResultLauncher<Array<String>>
+    private lateinit var saveGpx: ActivityResultLauncher<String>
+
     private var pendingSave: String? = null
     private var pendingImport: JSONObject? = null
     private var importProfOnly = false
@@ -88,6 +98,18 @@ class MainActivity : ComponentActivity() {
         Lang.de = prefs.getString("lang", "en") == "de"
         devUnlocked = prefs.getBoolean("dev", false)
         linkMsg = tr("Not connected", "Nicht verbunden")
+        // map tiles: OpenStreetMap wants an app name; cache in the app's own folders (no storage permission)
+        Configuration.getInstance().apply {
+            userAgentValue = packageName
+            osmdroidBasePath = File(filesDir, "osmdroid")
+            osmdroidTileCache = File(cacheDir, "osmdroid")
+        }
+        tracks = TrackStore(this).also { it.load() }
+        rec = GpsRecorder(this, tracks)
+        rec.kartKmh = { if (System.currentTimeMillis() - model.lastFastMs < 2000) model.fast.speed else null }
+        gpsEnabled = prefs.getBoolean("gps", true)
+        model.onFast = { f -> rec.kart(f.speed, f.armed) }
+        model.onSlow = { s -> onRideState(s) }
         ble = BleLink(
             this,
             onLine = { model.handle(it) },
@@ -105,7 +127,19 @@ class MainActivity : ComponentActivity() {
             pendingSave = null
             if (uri != null && t != null) writeUri(uri, t)
         }
+        saveGpx = registerForActivityResult(ActivityResultContracts.CreateDocument("application/gpx+xml")) { uri ->
+            val t = pendingSave
+            pendingSave = null
+            if (uri != null && t != null) writeUri(uri, t)
+        }
         openDoc = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) readImport(uri) }
+        askLoc = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            if (!hasLocPerm()) {
+                setGps(false)
+                toast(tr("No location permission - rides are stored without a GPS route.", "Keine Standort-Berechtigung - Fahrten werden ohne GPS-Route gespeichert."))
+            }
+            gpsUpdate()
+        }
         askPerms = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
             if (res.values.all { it }) scan()
             else toast(tr("Without the Bluetooth permission the app cannot find the kart.", "Ohne Bluetooth-Berechtigung kann die App das Kart nicht finden."))
@@ -125,10 +159,14 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         paused = false
+        gpsUpdate()
     }
 
     override fun onDestroy() {
         ticker.removeCallbacksAndMessages(null)
+        rec.end()
+        rec.listen(false)
+        if (svcOn) { stopService(Intent(this, GpsService::class.java)); svcOn = false }
         ble.disconnect()
         super.onDestroy()
     }
@@ -145,7 +183,13 @@ class MainActivity : ComponentActivity() {
             model.addLog("$t BT: $msg")
         }
         linkMsg = msg
+        if (s == BleLink.State.CONNECTED && gpsEnabled && !hasLocPerm() && !prefs.getBoolean("gpsAsked", false)) {
+            prefs.edit().putBoolean("gpsAsked", true).apply()
+            askLoc.launch(locPerms())
+        }
+        gpsUpdate()
         if (s == BleLink.State.CONNECTED) {
+            connectedAtMs = System.currentTimeMillis()
             found.clear()
             model.reset()
             val tz = java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000
@@ -154,6 +198,55 @@ class MainActivity : ComponentActivity() {
             send("LOG_GET")
             send("RIDES_GET")
         }
+    }
+
+    // ---------------- GPS route ----------------
+    private fun locPerms(): Array<String> =
+        if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.POST_NOTIFICATIONS)
+        else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+
+    fun hasLocPerm(): Boolean = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    fun setGps(on: Boolean) {
+        gpsEnabled = on
+        prefs.edit().putBoolean("gps", on).apply()
+        if (on && !hasLocPerm()) { askLoc.launch(locPerms()); return }
+        gpsUpdate()
+    }
+
+    /** GPS on while connected (and wanted); the foreground service keeps the fixes coming with the screen off. */
+    private fun gpsUpdate() {
+        val want = gpsEnabled && hasLocPerm() && linkState == BleLink.State.CONNECTED
+        if (!want && rec.recording) rec.end()
+        rec.listen(want)
+        if (want && !svcOn && !paused) {
+            try { ContextCompat.startForegroundService(this, Intent(this, GpsService::class.java)); svcOn = true } catch (_: Exception) { }
+        }
+        if (!want && svcOn) { stopService(Intent(this, GpsService::class.java)); svcOn = false }
+    }
+
+    /** The kart's ride state ("s" telemetry): the route follows the kart's ride, with the kart's start time. */
+    private fun onRideState(s: Slow) {
+        if (!rec.listening) return
+        if (rec.recording && (!s.rideOn || (s.rideStart > 0 && s.rideStart != rec.start))) rec.end()   // ended, or a new ride
+        // wait for the kart's start time (it gets the clock from the phone right after connecting)
+        if (s.rideOn && !rec.recording && (s.rideStart > 0 || System.currentTimeMillis() - connectedAtMs > 5000)) rec.begin(s.rideStart)
+    }
+
+    fun saveGpxFile(name: String, text: String) {
+        pendingSave = text
+        saveGpx.launch(name)
+    }
+
+    fun pickRideImport() = openDoc.launch(arrayOf("*/*"))
+
+    private fun importTracks(list: List<Track>) {
+        var n = 0
+        list.forEach { t ->
+            val dup = tracks.list.any { it.start == t.start && t.start > 0 && it.points.size == t.points.size && it.speed.size == t.speed.size }
+            if (!dup) { tracks.save(t); n++ }
+        }
+        toast(if (n > 0) tr("$n ride(s) imported", "$n Fahrt(en) importiert") else tr("Nothing new in this file", "Nichts Neues in dieser Datei"))
     }
 
     // ---------------- Bluetooth ----------------
@@ -230,11 +323,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun readImport(uri: Uri) {
-        val o = try {
-            JSONObject(contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: "")
-        } catch (_: Exception) { toast(tr("Not a valid JSON file", "Keine gueltige JSON-Datei")); return }
+        val text = try { contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: "" } catch (_: Exception) { "" }
+        if (text.trimStart().startsWith("<")) {                       // GPX route (from this app or any other)
+            val t = try { RideFiles.parseGpx(text, tracks) } catch (_: Exception) { null }
+            if (t == null) toast(tr("No GPS track found in this file", "Keine GPS-Strecke in dieser Datei")) else importTracks(listOf(t))
+            return
+        }
+        val o = try { JSONObject(text) } catch (_: Exception) { toast(tr("Not a valid JSON or GPX file", "Keine gueltige JSON- oder GPX-Datei")); return }
         val app = o.optString("app")
         if (app != "LeTelemetryOS" && app != "KART OS") { toast(tr("This is not a LeTelemetryOS file", "Das ist keine LeTelemetryOS-Datei")); return }
+        if (o.optString("kind") == "rides") { importTracks(RideFiles.parseRides(o, tracks)); return }
         pendingImport = o
         val profiles = o.optJSONArray("profiles")?.length() ?: 0
         importConfirm = if (importProfOnly || o.optString("kind") == "profile") {

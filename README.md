@@ -37,13 +37,14 @@ RadioMaster Pocket ──ELRS──▶ ER6 receiver ──CRSF──▶ ESP32 (L
 - ⏱️ Control loop on its own CPU core, independent of Wi-Fi and Bluetooth
 - 🌐 Web UI over its own Wi-Fi: live data, channel mapping (LEARN: move the stick or switch on the remote to assign it), profiles, diagnostics, terminal, logs, OTA updates
 - 🎚️ **Profile library**: up to 12 named profiles, any of them on the 3 positions of the profile switch
-- 📈 **Ride logger**: every ride with a speed graph, average and top speed
+- 📈 **Ride logger**: every ride with a speed graph, average and top speed, a name and file export. It starts with ARM and ends with DISARM, an END RIDE button, a switch on the remote or when the board is switched off (your choice)
 - 💾 **Backup**: export and import all settings and profiles as JSON
 - 🚫 Options that can't be used right now are **greyed out, with the reason shown below**
 
 ### Android app
 - Native app (Kotlin / Jetpack Compose), not a web app
 - Live view, profiles, all settings, rides with graphs, console, export and import
+- GPS route of every ride from the phone, a speed heat map on OpenStreetMap, AVG / TOP / MIN for any section you tap, replay, GPX export and import
 - English by default, German under Setup → App → Language
 - 🧪 **Driving from the phone is a hidden developer option** (app and web page), off by default. Bluetooth and Wi-Fi can drop out or lag and a phone has no real kill switch, so use it only on a stand with the wheels in the air. In the app: Setup → Developer options (at the bottom) → SHOW, then turn on "Drive with the phone". A DRIVE tab appears in the bottom bar.
 

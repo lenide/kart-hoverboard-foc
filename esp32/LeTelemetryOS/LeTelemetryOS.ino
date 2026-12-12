@@ -6,7 +6,7 @@
 #define ENABLE_CRSF_SPEED 1   // send speed to the radio as CRSF GPS frame (sensor "GSpd", km/h)
 
 #define FW_NAME    "LeTelemetryOS"
-#define FW_VERSION "5.1.5"
+#define FW_VERSION "5.2.0"
 
 #if !defined(ARDUINO_ARCH_ESP32)
 #error "LeTelemetryOS 5.x is for the ESP32 (board: ESP32 Dev Module / DOIT ESP32 DEVKIT V1). Use V4.4 for the ESP8266."
@@ -27,13 +27,18 @@
 #include "esp_attr.h"
 
 // ============================================================================
-// LeTelemetryOS v5.1 (formerly "Kart Telemetry OS")
+// LeTelemetryOS v5.2 (formerly "Kart Telemetry OS")
 // ============================================================================
 // Arduino IDE: board "ESP32 Dev Module", Partition Scheme "Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS)".
 // Libraries (library manager): WebSockets (Markus Sattler), ArduinoJson (Benoit Blanchon), NimBLE-Arduino (h2zero).
 // Partition table: partitions.csv in this folder (2 x 1.75 MB app for OTA + 384 KB LittleFS) is used
 // automatically - the app no longer fits the default table with Bluetooth. Switching from 5.0: flash ONCE over
 // USB; the file system is formatted, all settings are reset (export them from now on: DEBUG -> SETTINGS BACKUP).
+// v5.2:
+//  - Rides: always start with ARM; how they end is a setting (DISARM / END RIDE button in app or web / a switch on
+//    the remote / board switched off). Running rides are checkpointed at every disarm, so switching off keeps them.
+//  - Rides can be renamed (web page and app) and exported as a file; the Android app adds the phone's GPS route,
+//    a speed heat map, section statistics and a replay.
 // v5.1:
 //  - Rebranding: LeTelemetryOS (Wi-Fi name / Bluetooth name "LeTelemetryOS").
 //  - Bluetooth LE (Nordic UART Service) for the Android app: same commands and telemetry as the web page.
@@ -112,7 +117,7 @@
 #define RIDE_MAX_SEC      3600   // longest stored trace [s] (longer rides: summary is complete, trace keeps the first hour)
 #define RIDE_MAX_FILES    20     // newest rides with trace in /rides (summaries: RIDE_MAX_SUMMARY)
 #define RIDE_MAX_SUMMARY  100
-#define RIDE_MIN_M        30     // shorter rides (just arming / standing) are not stored
+#define RIDE_MIN_M        5      // shorter rides (armed, but not moved) are not stored
 
 // Bluetooth LE (Nordic UART Service): one line per message, '\n'-terminated, same text as the WebSocket.
 #define ENABLE_BLE     1
@@ -690,7 +695,10 @@ struct ExtConfig {
 
   // Developer options (appended in 5.1.1: an older, shorter /ext.bin is still read, these keep their defaults)
   uint8_t  devPhoneDrive = 0;    // 1 = driving from the phone (web UI / app) allowed. Off by default: not safe enough
-  uint8_t  devPad[3]     = {0, 0, 0};
+  // Ride end (5.2.0, in the former padding: older /ext.bin files read as 0 = end with DISARM, no switch)
+  uint8_t  rideEnd       = 0;    // RIDE_END_DISARM / _APP / _SWITCH / _BOARD
+  uint8_t  chRideP1      = 0;    // switch that ends the ride: channel + 1 (0 = none)
+  uint8_t  devPad[1]     = {0};
 } ext;
 #define EXT_SIZE_V51 offsetof(ExtConfig, devPhoneDrive)   // size of /ext.bin written by 5.1.0 and older
 
@@ -1270,7 +1278,7 @@ static void flushOutput(bool force) {
 }
 
 // ============================================================================
-// RIDE LOGGER (/rides): one ride = armed until disarmed for more than 2 s.
+// RIDE LOGGER (/rides): one ride = from ARM to DISARM (every arm starts a new ride).
 // Summary list /rides/index.bin (newest RIDE_MAX_SUMMARY), speed trace /rides/<id>.bin (1 byte per second,
 // km/h * 2) for the newest RIDE_MAX_FILES rides. Written only while disarmed (flash write stalls both cores).
 // ============================================================================
@@ -1293,8 +1301,13 @@ static uint32_t    rideNextId  = 1;
 static uint8_t     rideTrace[RIDE_MAX_SEC];
 static RideSummary rideCur;
 static bool        rideOn      = false;      // ride running (armed)
-static bool        ridePending = false;      // finished, waiting to be written
-static uint32_t    rideEndMs   = 0, rideStartMs = 0, rideLastSampleMs = 0;
+static uint32_t    rideStartMs = 0, rideLastSampleMs = 0;
+// A finished ride waits here until loop() writes it (flash writes only while disarmed). Own buffer, so re-arming
+// right away starts the next ride without losing the last one. Control task fills it only while it is free.
+static RideSummary   rideDone;
+static uint8_t       rideDoneTrace[RIDE_MAX_SEC];
+static volatile bool rideDoneQueued = false;
+static uint16_t      rideDropped = 0;         // rides lost because the previous one was not written yet
 static float       rideDistM   = 0.0f, rideMovS = 0.0f, rideTop = 0.0f;
 static uint16_t    rideAllTop10 = 0;         // all-time top speed of the stored rides
 
@@ -1305,19 +1318,38 @@ static void rideRecalcTop() {
   for (uint16_t i = 0; i < rideCount; i++) if (rideList[i].topKmh10 > rideAllTop10) rideAllTop10 = rideList[i].topKmh10;
 }
 
+// How a ride ends (ext.rideEnd). It always starts with ARM.
+#define RIDE_END_DISARM 0      // every DISARM ends it
+#define RIDE_END_APP    1      // END RIDE button in the app / on the web page
+#define RIDE_END_SWITCH 2      // flipping a switch on the remote (ext.chRideP1)
+#define RIDE_END_BOARD  3      // board switched off (no board data for 3 s while disarmed, or the ESP lost power too)
+static volatile bool rideEndReq    = false;   // RIDE_END from the app / web page (works in every mode)
+static bool          rideCkptDirty = false;   // running ride changed since the last checkpoint (/rides/cur.bin)
+static float         rideArmedS    = 0.0f;    // ride time = armed time (pauses while disarmed do not count)
+
+// Control task: hand the running ride over to loop() for writing
+static void rideFinish() {
+  rideOn = false;
+  rideCkptDirty = false;
+  if (rideCur.distM < RIDE_MIN_M) return;
+  if (rideDoneQueued) { rideDropped++; return; }
+  rideDone = rideCur;
+  memcpy(rideDoneTrace, rideTrace, rideCur.samples);
+  rideDoneQueued = true;
+}
+
 // Control task, every control cycle (20 ms with KartLink)
 static void rideTick(uint32_t now, float dtSec) {
+  static bool    wasArmed = false;
+  static int8_t  swLast   = -1;
   bool armed = isArmed();
-  if (armed && !rideOn) {
-    if (!ridePending) {                       // new ride (re-armed within 2 s: the previous one continues)
-      memset(&rideCur, 0, sizeof(rideCur));
-      rideCur.startEpoch = timeKnown ? (uint32_t)time(nullptr) : 0;
-      rideCur.slot   = profIdx();
-      rideCur.profNo = activeProfNo();
-      rideDistM = 0.0f; rideMovS = 0.0f; rideTop = 0.0f;
-      rideStartMs = now; rideLastSampleMs = now;
-    }
-    ridePending = false;
+  if (armed && !rideOn) {                     // ARM starts a new ride
+    memset(&rideCur, 0, sizeof(rideCur));
+    rideCur.startEpoch = timeKnown ? (uint32_t)time(nullptr) : 0;
+    rideCur.slot   = profIdx();
+    rideCur.profNo = activeProfNo();
+    rideDistM = 0.0f; rideMovS = 0.0f; rideTop = 0.0f; rideArmedS = 0.0f;
+    rideStartMs = now; rideLastSampleMs = now;
     rideOn = true;
   }
   if (rideOn) {
@@ -1325,22 +1357,45 @@ static void rideTick(uint32_t now, float dtSec) {
     if (dtSec > 0.0f && dtSec < 0.5f) {
       rideDistM += v / 3.6f * dtSec;
       if (v > 1.0f) rideMovS += dtSec;
+      if (armed) rideArmedS += dtSec;
     }
     if (v > rideTop) rideTop = v;
-    while ((now - rideLastSampleMs) >= 1000) {
-      rideLastSampleMs += 1000;
-      if (rideCur.samples < RIDE_MAX_SEC) rideTrace[rideCur.samples++] = (uint8_t)constrain(lroundf(v * 2.0f), 0L, 255L);
+    if (armed) {                              // speed trace only while armed (a long pause does not fill it)
+      while ((now - rideLastSampleMs) >= 1000) {
+        rideLastSampleMs += 1000;
+        if (rideCur.samples < RIDE_MAX_SEC) rideTrace[rideCur.samples++] = (uint8_t)constrain(lroundf(v * 2.0f), 0L, 255L);
+      }
+    } else {
+      rideLastSampleMs = now;
     }
     rideCur.distM    = (uint32_t)rideDistM;
-    rideCur.durS     = (uint16_t)min((uint32_t)65535, (now - rideStartMs) / 1000UL);
+    rideCur.durS     = (uint16_t)min(65535.0f, rideArmedS);
     rideCur.movS     = (uint16_t)min(65535.0f, rideMovS);
     rideCur.topKmh10 = (uint16_t)lroundf(rideTop * 10.0f);
     rideCur.avgKmh10 = (rideMovS > 1.0f) ? (uint16_t)lroundf(rideDistM / rideMovS * 36.0f) : 0;
+    if (wasArmed && !armed) rideCkptDirty = true;            // checkpoint at every disarm (see rideService)
   }
-  if (!armed && rideOn) {
-    rideOn = false;
-    if (rideCur.distM >= RIDE_MIN_M) { ridePending = true; rideEndMs = now; }
+
+  // ---- end of the ride ----
+  bool swFlip = false;
+  uint8_t ch = (ext.chRideP1 >= 1 && ext.chRideP1 <= 16) ? (uint8_t)(ext.chRideP1 - 1) : 255;
+  if (ch != 255 && state.rcConnected) {
+    int8_t s = chHigh(ch) ? 1 : 0;
+    swFlip = (swLast >= 0 && s != swLast);
+    swLast = s;
+  } else {
+    swLast = -1;                              // signal lost: re-learn the position, a failsafe value is no flip
   }
+  bool end = rideEndReq;
+  if (end) rideEndReq = false;               // cleared only when seen (set by loop(), read here)
+  switch (ext.rideEnd) {
+    case RIDE_END_APP:    break;
+    case RIDE_END_SWITCH: end = end || swFlip; break;
+    case RIDE_END_BOARD:  end = end || (!armed && state.stmRxFrames > 0 && (now - state.lastStmRxMs) > 3000); break;
+    default:              end = end || !armed; break;
+  }
+  if (rideOn && end) rideFinish();            // still armed (button / switch): the next ride starts right away
+  wasArmed = armed;
 }
 
 static void rideWriteIndex() {
@@ -1351,20 +1406,14 @@ static void rideWriteIndex() {
 }
 
 static void rideSave() {
-  static RideSummary r;
-  static uint8_t     tr[RIDE_MAX_SEC];
-  {
-    CtrlLock l;
-    if (!ridePending || rideOn) return;
-    r = rideCur;
-    memcpy(tr, rideTrace, r.samples);
-    ridePending = false;
-  }
+  if (!rideDoneQueued) return;
+  RideSummary r = rideDone;                 // the control task leaves rideDone alone while it is queued
   r.id = rideNextId++;
   char p[24];
   ridePath(r.id, p, sizeof(p));
   File f = LittleFS.open(p, "w");
-  if (f) { f.write(tr, r.samples); f.close(); }
+  if (f) { f.write(rideDoneTrace, r.samples); f.close(); }
+  rideDoneQueued = false;
   if (rideCount >= RIDE_MAX_SUMMARY) {                       // drop the oldest summary
     memmove(&rideList[0], &rideList[1], sizeof(RideSummary) * (RIDE_MAX_SUMMARY - 1));
     rideCount = RIDE_MAX_SUMMARY - 1;
@@ -1380,9 +1429,107 @@ static void rideSave() {
        r.topKmh10 / 10.0f, r.avgKmh10 / 10.0f);
 }
 
-// loop(): write a finished ride 2 s after disarming
+// Checkpoint of the running ride (/rides/cur.bin = summary + trace). If the ESP loses power with the board
+// (mode "board off", or a crash), the next boot stores it as a finished ride.
+#define RIDE_CKPT "/rides/cur.bin"
+static bool rideCkptOnFlash = false;
+
+static void rideCheckpoint() {
+  RideSummary r;
+  {
+    CtrlLock l;
+    r = rideCur;                              // the trace below r.samples does not change any more
+    rideCkptDirty = false;
+  }
+  File f = LittleFS.open(RIDE_CKPT, "w");
+  if (!f) return;
+  f.write((const uint8_t *)&r, sizeof(r));
+  f.write(rideTrace, r.samples);
+  f.close();
+  rideCkptOnFlash = true;
+}
+
+// Boot: a checkpoint left over = the ride ended by switching off. Store it like any finished ride.
+static void rideRecover() {
+  File f = LittleFS.open(RIDE_CKPT, "r");
+  if (!f) return;
+  RideSummary r;
+  bool ok = f.read((uint8_t *)&r, sizeof(r)) == sizeof(r) && r.samples <= RIDE_MAX_SEC &&
+            f.read(rideDoneTrace, r.samples) == r.samples;
+  f.close();
+  LittleFS.remove(RIDE_CKPT);
+  if (!ok || r.distM < RIDE_MIN_M) return;
+  rideDone = r;
+  rideDoneQueued = true;
+  rideSave();
+  klog("Ride from before the power-off stored (%.2f km)", r.distM / 1000.0f);
+}
+
+// loop(): write a finished ride right after disarming
 static void rideService(uint32_t now) {
-  if (ridePending && !rideOn && !isArmed() && (now - rideEndMs) >= 2000 && plReady) rideSave();
+  (void)now;
+  bool armed = isArmed();
+  if (rideDoneQueued && !armed && plReady) {
+    rideSave();
+    if (rideCkptOnFlash) { LittleFS.remove(RIDE_CKPT); rideCkptOnFlash = false; }   // belonged to the saved ride
+  }
+  if (!armed && plReady && !rideDoneQueued) {
+    if (rideOn && rideCkptDirty && ext.rideEnd != RIDE_END_DISARM) rideCheckpoint();
+    else if (!rideOn && rideCkptOnFlash) { LittleFS.remove(RIDE_CKPT); rideCkptOnFlash = false; }
+  }
+  if (rideDropped) {
+    klog("Ride logger: %u ride(s) not stored (re-armed before the previous ride was written)", rideDropped);
+    rideDropped = 0;
+  }
+}
+
+// ---- Ride names: /rides/names.bin, records {id, name}. Only written while disarmed. ----
+#define RIDE_NAME_LEN 28
+struct RideName { uint32_t id; char name[RIDE_NAME_LEN]; };
+
+// Printable text only, no characters that break JSON or HTML; cut on a UTF-8 character boundary.
+static void rideNameClean(const char *in, char *out) {
+  size_t n = 0;
+  for (const char *s = in; *s && n < RIDE_NAME_LEN - 1; s++) {
+    uint8_t c = (uint8_t)*s;
+    if (c < 0x20 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&') continue;
+    out[n++] = (char)c;
+  }
+  while (n > 0 && ((uint8_t)out[n - 1] & 0xC0) == 0x80) n--;            // drop a cut multi-byte character
+  if (n > 0 && ((uint8_t)out[n - 1] & 0xC0) == 0xC0) n--;
+  out[n] = 0;
+  while (n > 0 && out[n - 1] == ' ') out[--n] = 0;
+}
+
+static bool rideIdStored(uint32_t id) {
+  for (uint16_t i = 0; i < rideCount; i++) if (rideList[i].id == id) return true;
+  return false;
+}
+
+// Rename (empty name = back to the number). Rewrites the file and drops names of rides that are gone.
+static const char *rideRename(uint32_t id, const char *name) {
+  if (isArmed()) return "not while armed";
+  if (!rideIdStored(id)) return "no such ride";
+  File out = LittleFS.open("/rides/names.tmp", "w");       // streamed copy: no big buffer on the stack
+  if (!out) return "file error";
+  uint16_t n = 0;
+  File in = LittleFS.open("/rides/names.bin", "r");
+  if (in) {
+    RideName rec;
+    while (n < RIDE_MAX_SUMMARY && in.read((uint8_t *)&rec, sizeof(rec)) == sizeof(rec)) {
+      if (rec.id != id && rideIdStored(rec.id)) { out.write((const uint8_t *)&rec, sizeof(rec)); n++; }
+    }
+    in.close();
+  }
+  RideName nr;
+  memset(&nr, 0, sizeof(nr));
+  nr.id = id;
+  rideNameClean(name, nr.name);
+  if (nr.name[0] && n < RIDE_MAX_SUMMARY) out.write((const uint8_t *)&nr, sizeof(nr));
+  out.close();
+  LittleFS.remove("/rides/names.bin");
+  LittleFS.rename("/rides/names.tmp", "/rides/names.bin");
+  return nullptr;
 }
 
 static void rideInit() {
@@ -1397,6 +1544,7 @@ static void rideInit() {
   }
   rideNextId = rideCount ? rideList[rideCount - 1].id + 1 : 1;
   rideRecalcTop();
+  rideRecover();
 }
 
 static void rideClearAll() {
@@ -2381,6 +2529,8 @@ static void sanitizeExt() {
   ext.chLimit = sanitizeCh(ext.chLimit, true, 255);
   ext.vlimOff  = ext.vlimOff ? 1 : 0;
   if (ext.chVlimP1 > 16) ext.chVlimP1 = 0;
+  if (ext.rideEnd > 3) ext.rideEnd = 0;
+  if (ext.chRideP1 > 16) ext.chRideP1 = 0;
   ext.chAux1  = sanitizeCh(ext.chAux1,  true, 255);
   ext.chAux2  = sanitizeCh(ext.chAux2,  true, 255);
   ext.limitMinPct   = constrain(ext.limitMinPct, (uint8_t)5, (uint8_t)100);
@@ -3128,7 +3278,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <body>
 
 <header>
-  <div class="brand">Le<span>Telemetry</span>OS // v5.1</div>
+  <div class="brand">Le<span>Telemetry</span>OS // v5.2</div>
   <div class="badges">
     <span id="bWs" class="badge">WS: --</span>
     <span id="bRc" class="badge">ELRS: --</span>
@@ -3531,7 +3681,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   <!-- ===================== RIDES ===================== -->
   <div id="page-rides" class="page">
     <div class="card">
-      <div class="card-head"><span>CURRENT RIDE</span><span class="mono" id="rNowTag">NOT ARMED</span></div>
+      <div class="card-head"><span>CURRENT RIDE</span><span><button class="btn" id="rEndBtn" style="display:none" onclick="rideEndNow()">END RIDE</button> <span class="mono" id="rNowTag">NOT ARMED</span></span></div>
       <div class="kpi-grid">
         <div class="kpi"><div class="kpi-label">DISTANCE</div><div class="kpi-val" id="rNowDist">0.00</div><div class="kpi-sub">KM</div></div>
         <div class="kpi"><div class="kpi-label">TIME</div><div class="kpi-val" id="rNowTime">0:00</div><div class="kpi-sub">MIN</div></div>
@@ -3554,15 +3704,26 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     </div>
 
     <div class="card" id="rideDetail" style="display:none">
-      <div class="card-head"><span id="rdTitle">RIDE</span><span class="mono" id="rdInfo">--</span></div>
+      <div class="card-head"><span id="rdTitle">RIDE</span><span><button class="btn" onclick="rideRename()">RENAME</button> <button class="btn" onclick="rideExport()">EXPORT</button></span></div>
+      <div class="hint mono" id="rdInfo">--</div>
       <canvas id="rideChart" class="plot tall"></canvas>
       <div class="legend"><span><i style="background:#38bdf8"></i>SPEED</span><span><i style="background:#f59e0b"></i>AVERAGE</span><span><i style="background:#ef4444"></i>TOP</span></div>
     </div>
 
     <div class="card">
+      <div class="card-head"><span>RIDE START / END</span></div>
+      <div class="row"><span>A ride ends with</span><select id="rEndMode" onchange="rideCfgUi()">
+        <option value="0">DISARM</option><option value="1">END RIDE button (app / web)</option>
+        <option value="2">Switch on the remote</option><option value="3">Board switched off</option></select></div>
+      <div class="row" id="rowRideCh"><span>Switch (flip it = end the ride)</span><select id="mRideCh"></select></div>
+      <div class="row"><span></span><button class="btn primary" onclick="rideCfgSave()">SAVE</button></div>
+      <div class="hint" id="rEndHint"></div>
+    </div>
+
+    <div class="card">
       <div class="card-head"><span>STORAGE</span></div>
       <div class="row" id="rowRideClr"><span>Delete all stored rides</span><button class="btn danger" onclick="ridesClear()">DELETE ALL</button></div>
-      <div class="hint">A ride = armed until disarmed (re-arming within 2 s continues it). Rides shorter than 30 m are not stored. The newest 100 rides keep their summary, the newest 20 also the speed graph (up to 1 h). Saved 2 s after disarming.</div>
+      <div class="hint">A ride starts with ARM and ends as chosen above; its time counts only while armed. Rides shorter than 5 m are not stored. The newest 100 rides keep their summary and name, the newest 20 also the speed graph (up to 1 h). EXPORT saves a ride as a file the Android app can import. GPS routes and the map are in the Android app: a browser only gives a page its location over HTTPS, and the kart page is plain HTTP.</div>
     </div>
   </div>
 
@@ -3655,6 +3816,7 @@ function initUi() {
   }
   $('chGrid').innerHTML = chHtml;
 
+  { let h = '<option value="255">NONE</option>'; for (let i = 0; i < 16; i++) h += `<option value="${i}">CH ${i+1}</option>`; $('mRideCh').innerHTML = h; }
   const optional = ['mProf','mBrake','mRev','mKill','mLim','mVlim','mAux1','mAux2'];
   ['mThr','mSteer','mArm'].concat(optional).forEach(id => {
     let h = optional.indexOf(id) >= 0 ? '<option value="255">DISABLED</option>' : '';
@@ -3968,6 +4130,7 @@ function applyConfigToUi(c) {
   $('mKill').value = c.chKill;
   $('mLim').value  = c.chLim;
   if (c.chVlim !== undefined) $('mVlim').value = c.chVlim;
+  if (c.rideEnd !== undefined) { $('rEndMode').value = c.rideEnd; $('mRideCh').value = c.chRide; rideCfgUi(); }
   if (c.vlimOn !== undefined) { $('vlOn').classList.toggle('active', !!c.vlimOn); $('vlOff').classList.toggle('active', !c.vlimOn); }
   $('mAux1').value = c.chAux1;
   $('mAux2').value = c.chAux2;
@@ -4205,6 +4368,7 @@ function updateRideNow(d) {
   if (d.ro && !rideOnNow) rideLive = [];
   rideOnNow = !!d.ro;
   setText('rNowTag', d.ro ? 'RIDING' : (d.rd ? 'LAST RIDE' : 'NOT ARMED'));
+  el('rEndBtn').style.display = d.ro ? '' : 'none';
   setText('rNowDist', (d.rd / 1000).toFixed(2));
   setText('rNowTime', fmtDur(d.rs));
   setText('rNowAvg', (d.ra / 10).toFixed(1));
@@ -4277,9 +4441,9 @@ function applyRides(d) {
 
 function renderRideList() {
   let h = '<div class="ride-row head"><span>DATE</span><span>KM</span><span>TIME</span><span>AVG</span><span>TOP</span></div>';
-  if (!ridesData.length) h += '<div class="ride-empty">No rides yet - a ride is stored after disarming (min. 30 m).</div>';
+  if (!ridesData.length) h += '<div class="ride-empty">No rides yet - a ride is stored after disarming (min. 5 m).</div>';
   ridesData.forEach(r => {
-    h += `<div class="ride-row${r[0] === rideSel ? ' sel' : ''}" onclick="openRide(${r[0]})"><span>#${r[0]} ${fmtDate(r[1])}</span>` +
+    h += `<div class="ride-row${r[0] === rideSel ? ' sel' : ''}" onclick="openRide(${r[0]})"><span>${r[10] ? r[10] : '#' + r[0]} ${fmtDate(r[1])}</span>` +
          `<span>${(r[2] / 1000).toFixed(2)}</span><span>${fmtDur(r[3])}</span><span>${(r[6] / 10).toFixed(1)}</span><span>${(r[5] / 10).toFixed(1)}</span></div>`;
   });
   $('rideList').innerHTML = h;
@@ -4292,7 +4456,7 @@ function openRide(id) {
   const r = ridesData.find(x => x[0] === id);
   if (!r) return;
   $('rideDetail').style.display = '';
-  setText('rdTitle', `RIDE #${id} \u00b7 ${fmtDate(r[1])}`);
+  setText('rdTitle', `${r[10] ? r[10] : 'RIDE #' + id} \u00b7 ${fmtDate(r[1])}`);
   setText('rdInfo', `${(r[2] / 1000).toFixed(2)} km \u00b7 ${fmtDur(r[3])} \u00b7 avg ${(r[6] / 10).toFixed(1)} \u00b7 top ${(r[5] / 10).toFixed(1)} km/h`);
   renderRideList();
   send('RIDE_GET:' + id);
@@ -4304,6 +4468,47 @@ function applyRideTrace(d) {
   if (d.o === 0) rideTrace = [];
   rideTrace = rideTrace.concat((d.v || []).map(v => v / 2));
   drawRideChart();
+}
+
+const RIDE_END_HINT = [
+  'Every DISARM ends the ride, the next ARM starts a new one.',
+  'The ride goes on over disarm / arm until you press END RIDE (here or in the app). Switching the board off ends it too.',
+  'Flipping the switch ends the ride (while armed the next one starts right away). Switching the board off ends it too.',
+  'The ride goes on over disarm / arm and ends when the board is switched off (no board data for 3 s while disarmed). If the ESP is switched off with it, the ride is stored at the next start.'];
+function rideCfgUi() {
+  const m = +$('rEndMode').value;
+  $('rowRideCh').style.display = m === 2 ? '' : 'none';
+  setText('rEndHint', RIDE_END_HINT[m] || '');
+}
+function rideCfgSave() {
+  const m = +$('rEndMode').value, ch = +$('mRideCh').value;
+  if (m === 2 && ch === 255) { alert('Pick the switch channel first.'); return; }
+  send('RIDE_CFG:' + m + ',' + ch);
+}
+function rideEndNow() { if (confirm('End the current ride now?')) send('RIDE_END'); }
+
+function rideRename() {
+  const r = ridesData.find(x => x[0] === rideSel);
+  if (!r) return;
+  if (liveArmed) { alert('Disarm first - the name is written to flash, which is only done while disarmed.'); return; }
+  const n = prompt('Name for this ride (empty = number only):', r[10] || '');
+  if (n === null) return;
+  send('RIDE_NAME:' + rideSel + ',' + n.replace(/[\r\n]/g, ' ').slice(0, 27));
+}
+
+// Same file format as the Android app ("kind":"rides"), so the app can import it
+function rideExport() {
+  const r = ridesData.find(x => x[0] === rideSel);
+  if (!r) return;
+  if (rideTrace.length < r[7]) { alert('The speed graph is still loading - try again in a moment.'); return; }
+  const o = { app: 'LeTelemetryOS', kind: 'rides', v: 1, rides: [{
+    name: r[10] || '', start: r[1], distM: r[2], durS: r[3], movS: r[4], top: r[5] / 10, avg: r[6] / 10,
+    speed: rideTrace, track: [] }] };
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(o)], { type: 'application/json' }));
+  a.download = `ride_${r[0]}_${r[1] || 0}.json`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 
 function drawRideChart() {
@@ -4685,6 +4890,8 @@ static const SettingDef SETTINGS[] = {
   {"a2Inv",    &ext.aux2Inv,          PT_BOOL, 0, 1},
   {"vlimOff",  &ext.vlimOff,          PT_U8,   0, 1},
   {"vlimCh",   &ext.chVlimP1,         PT_U8,   0, 16},     // channel + 1, 0 = none
+  {"rideEnd",  &ext.rideEnd,          PT_U8,   0, 3},
+  {"rideCh",   &ext.chRideP1,         PT_U8,   0, 16},     // channel + 1, 0 = none
   {"wheel",    &cfg.wheelDiameterMm,  PT_U16,  100, 600},
   {"vcal",     &cfg.voltCalib,        PT_FLOAT100, 80, 120},
   {"strRed",   &cfg.speedSteerReduce, PT_U8,   0, 80},
@@ -4866,7 +5073,8 @@ static size_t buildConfigJson(char *buf, size_t sz) {
     "\"wheel\":%u,\"vcal\":%.2f,\"strRed\":%u,\"trim\":%d,\"bWarn\":%u,\"bCut\":%u,\"bLimp\":%u,\"limMin\":%u,\"idle\":%u,"
     "\"proto\":%u,\"stmBaud\":%lu,\"crcMode\":%u,\"txMs\":%u,\"showErr\":%d,\"ignCrc\":%d,\"pauseTx\":%d,"
     "\"wSsid\":\"%s\",\"apSsid\":\"%s\",\"staIp\":\"%s\",\"txDbm\":%u,\"apCh\":%u,\"vlimOn\":%d,\"chVlim\":%u,"
-    "\"logKb\":%u,\"logDays\":%u,\"logSec\":%u,\"fw\":\"%s\",\"ble\":%d,\"armed\":%d,\"dev\":%u,\"src\":%u}",
+    "\"logKb\":%u,\"logDays\":%u,\"logSec\":%u,\"fw\":\"%s\",\"ble\":%d,\"armed\":%d,\"dev\":%u,\"src\":%u,"
+    "\"rideEnd\":%u,\"chRide\":%u}",
     cfg.autoSwitchRc ? 1 : 0, cfg.chThr, cfg.chSteer, cfg.chArm, cfg.chProfile, cfg.chBrake, cfg.chReverse,
     cfg.thrBidirectional ? 1 : 0, cfg.invThr ? 1 : 0, cfg.invSteer ? 1 : 0, cfg.invArm ? 1 : 0, cfg.deadzoneUs,
     ext.chKill, ext.chLimit, ext.chAux1, ext.chAux2, ext.aux1AutoArm ? 1 : 0, ext.aux1Inv ? 1 : 0, ext.aux2Inv ? 1 : 0,
@@ -4877,7 +5085,8 @@ static size_t buildConfigJson(char *buf, size_t sz) {
     ssidEsc, apEsc, ip, ext.wifiTxDbm, ext.apChannel,
     ext.vlimOff ? 0 : 1, (ext.chVlimP1 >= 1 && ext.chVlimP1 <= 16) ? (unsigned)(ext.chVlimP1 - 1) : 255U,
     ext.logMaxKb, ext.logKeepDays, ext.logRideSec, FW_VERSION, ENABLE_BLE, isArmed() ? 1 : 0,
-    ext.devPhoneDrive, cfg.ctrlSource
+    ext.devPhoneDrive, cfg.ctrlSource,
+    ext.rideEnd, (ext.chRideP1 >= 1 && ext.chRideP1 <= 16) ? (unsigned)(ext.chRideP1 - 1) : 255U
   );
   return clampLen(n, sz);
 }
@@ -4899,18 +5108,31 @@ static size_t buildProfilesJson(char *buf, size_t sz) {
   return clampLen(n, sz);
 }
 
-// One page of the ride list (newest first): r = [id, start epoch, m, s, moving s, top*10, avg*10, samples, slot, profile]
+// One page of the ride list (newest first): r = [id, start epoch, m, s, moving s, top*10, avg*10, samples, slot, profile, name]
 #define RIDES_PAGE 20
 static size_t buildRidesJson(char *buf, size_t sz, uint16_t off) {
   uint32_t totM = 0;
   for (uint16_t i = 0; i < rideCount; i++) totM += rideList[i].distM;
+  // names of the rides on this page: one pass over the names file (names are stored clean, see rideNameClean)
+  static char pageNames[RIDES_PAGE][RIDE_NAME_LEN];
+  memset(pageNames, 0, sizeof(pageNames));
+  File nf = LittleFS.open("/rides/names.bin", "r");
+  if (nf) {
+    RideName rec;
+    while (nf.read((uint8_t *)&rec, sizeof(rec)) == sizeof(rec)) {
+      rec.name[RIDE_NAME_LEN - 1] = 0;
+      for (uint16_t k = 0; k < RIDES_PAGE && off + k < rideCount; k++)
+        if (rideList[rideCount - 1 - (off + k)].id == rec.id) { memcpy(pageNames[k], rec.name, RIDE_NAME_LEN); break; }
+    }
+    nf.close();
+  }
   int n = snprintf(buf, sz, "{\"type\":\"rides\",\"o\":%u,\"n\":%u,\"at\":%u,\"tm\":%lu,\"r\":[",
                    off, rideCount, rideAllTop10, (unsigned long)totM);
   for (uint16_t k = 0; k < RIDES_PAGE && off + k < rideCount && n > 0 && (size_t)n < sz; k++) {
     const RideSummary &r = rideList[rideCount - 1 - (off + k)];
-    n += snprintf(buf + n, sz - n, "%s[%lu,%lu,%lu,%u,%u,%u,%u,%u,%u,%u]", k ? "," : "",
+    n += snprintf(buf + n, sz - n, "%s[%lu,%lu,%lu,%u,%u,%u,%u,%u,%u,%u,\"%s\"]", k ? "," : "",
                   (unsigned long)r.id, (unsigned long)r.startEpoch, (unsigned long)r.distM, r.durS, r.movS,
-                  r.topKmh10, r.avgKmh10, r.samples, r.slot, r.profNo);
+                  r.topKmh10, r.avgKmh10, r.samples, r.slot, r.profNo, pageNames[k]);
   }
   if (n > 0 && (size_t)n < sz) n += snprintf(buf + n, sz - n, "]}");
   return clampLen(n, sz);
@@ -5019,18 +5241,19 @@ bool broadcastFastTelemetry() {
 bool broadcastSlowTelemetry() {
   if (!anyClient()) return false;
   if (ESP.getFreeHeap() < 6000) return false;
-  static char buf[400];
+  static char buf[460];
   int n = snprintf(buf, sizeof(buf),
     "{\"type\":\"s\",\"proto\":%u,\"peak\":%.1f,\"pct\":%u,\"minV\":%.1f,\"pA\":%.1f,\"rssi\":%u,"
     "\"rpmL\":%d,\"rpmR\":%d,\"trip\":%.2f,\"odo\":%.1f,\"lim\":%u,\"limp\":%d,\"vg\":%d,\"vl\":%u,"
-    "\"lu\":%lu,\"lb\":%lu,\"lr\":%u,\"ro\":%d,\"rd\":%lu,\"rs\":%u,\"rt\":%u,\"ra\":%u,\"at\":%u,\"rn\":%u,\"ble\":%d}",
+    "\"lu\":%lu,\"lb\":%lu,\"lr\":%u,\"ro\":%d,\"rd\":%lu,\"rs\":%u,\"rt\":%u,\"ra\":%u,\"at\":%u,\"rn\":%u,\"ble\":%d,\"rst\":%lu}",
     cfg.protoMode, state.peakSpeedKmh, state.batPercent, state.minVoltageV, state.peakAmp, linkStats.rssi1,
     state.rpmL, state.rpmR, state.tripKm, ext.totalKm + state.odoPendingKm,
     state.limitPct, state.limpActive ? 1 : 0,
     state.vlimGlobalOn ? 1 : 0, state.vlimActive ? (unsigned)activeExt().vLimKmh : 0U,
     (unsigned long)plUsedKb, (unsigned long)(plBudget() / 1024), (unsigned)((plLen * 100) / (plBufSize ? plBufSize : 1)),
     rideOn ? 1 : 0, (unsigned long)rideCur.distM, rideCur.durS, rideCur.topKmh10, rideCur.avgKmh10,
-    max(rideAllTop10, rideOn ? rideCur.topKmh10 : (uint16_t)0), rideCount, bleConnected() ? 1 : 0
+    max(rideAllTop10, rideOn ? rideCur.topKmh10 : (uint16_t)0), rideCount, bleConnected() ? 1 : 0,
+    (unsigned long)(rideOn ? rideCur.startEpoch : 0)
   );
   return wsSend(-1, buf, clampLen(n, sizeof(buf)));
 }
@@ -5172,6 +5395,8 @@ static void onWsEventLocked(uint8_t num, WStype_t type, uint8_t *payload, size_t
         tv.tv_usec = 0;
         settimeofday(&tv, nullptr);
       }
+      if (rideOn && rideCur.startEpoch == 0)           // ride started before the clock was known: date it back
+        rideCur.startEpoch = (uint32_t)(ep - (long long)((millis() - rideStartMs) / 1000UL));
       if (!timeKnown) {
         timeKnown = true;
         klog("Clock set from phone (uptime %lus)", (unsigned long)(millis() / 1000UL));
@@ -5356,6 +5581,25 @@ static void onWsEventLocked(uint8_t num, WStype_t type, uint8_t *payload, size_t
     traceOff = 0;
     traceLen = 0;
     traceClient = (int8_t)num;
+  } else if (strncmp(msg, "RIDE_NAME:", 10) == 0) {     // RIDE_NAME:<id>,<name>  (empty name = number only)
+    char *e = nullptr;
+    uint32_t id = (uint32_t)strtoul(msg + 10, &e, 10);
+    const char *nm = (e && *e == ',') ? e + 1 : "";
+    const char *err = rideRename(id, nm);
+    if (err) klog("Rename ride #%lu rejected: %s", (unsigned long)id, err);
+    else { klog("Ride #%lu renamed", (unsigned long)id); ridesReqMask = 0xFF; memset(ridesOff, 0, sizeof(ridesOff)); }
+  } else if (strncmp(msg, "RIDE_CFG:", 9) == 0) {      // RIDE_CFG:<end mode 0..3>,<switch channel 0..15 / 255>
+    int md = 0, ch = 255;
+    if (sscanf(msg + 9, "%d,%d", &md, &ch) >= 1) {
+      ext.rideEnd  = (uint8_t)constrain(md, 0, 3);
+      ext.chRideP1 = (ch >= 0 && ch < 16) ? (uint8_t)(ch + 1) : 0;
+      markConfigDirty();
+      klog("Ride end: %s", ext.rideEnd == RIDE_END_APP ? "END RIDE button" : ext.rideEnd == RIDE_END_SWITCH ? "switch" :
+                           ext.rideEnd == RIDE_END_BOARD ? "board off" : "disarm");
+      broadcastConfig();
+    }
+  } else if (strcmp(msg, "RIDE_END") == 0) {
+    if (rideOn) { rideEndReq = true; klog("Ride ended (button)"); }
   } else if (strcmp(msg, "RIDES_CLEAR") == 0) {
     if (isArmed()) klog("Delete rides rejected: ARMED - disarm first");
     else { rideClearAll(); ridesReqMask = 0xFF; memset(ridesOff, 0, sizeof(ridesOff)); }

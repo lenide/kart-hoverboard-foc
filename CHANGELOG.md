@@ -2,6 +2,22 @@
 
 Version numbers cover the whole package: 🛹 board firmware, 📡 LeTelemetryOS (ESP32) and 📱 the Android app.
 
+## [5.2.0] - 2026-12-12
+
+### ➕ Added
+- 🗺️ **GPS route of every ride (app).** While the app is connected over Bluetooth, the phone records where the kart drives, only while it is armed and with the kart's own wheel speed. The route belongs to exactly that ride because it uses the kart's ride start time. It keeps recording with the screen off; a notification shows that. Routes are stored in the app, because the ESP has no room for GPS data. The web page cannot do this: browsers give the location only to HTTPS pages, and the kart page is plain HTTP.
+- 🔥 **Speed heat map (app).** MAP shows one ride, HEAT MAP shows all routes, coloured from blue (slow) to red (fast), on OpenStreetMap.
+- 👆 **Tap the route for section statistics.** AVG, TOP and MIN of the stretch around the tapped spot. The stretch follows the zoom: zoomed out it is long, zoomed in only a few metres. On the heat map of all rides it covers every pass through the circle.
+- ▶️ **Replay (app).** A dot drives the route at 1×, 4×, 16× or 64× speed, in the speed colour, with a slider to jump.
+- ✏️ **Rename rides** (web page and app). The name is stored on the kart, so both show it.
+- 📤 **Export and import rides.** Web page: EXPORT per ride. App: EXPORT per ride, EXPORT ALL, GPX for other apps (Google Earth, Strava, …) and IMPORT of the app's own files, the web page's files and any GPX track.
+- 🏁 **How a ride ends is a setting** (Rides tab, web page and app): with DISARM, with an END RIDE button (app or web), by flipping a switch on the remote (with LEARN), or when the board is switched off. A ride always starts with ARM. END RIDE is also available in the other modes.
+
+### 🔧 Changed
+- 📡 Every ARM starts a new ride. Before, re-arming within 2 s continued the previous ride. Rides from 5 m on are stored (before: 30 m), right after they end (before: 2 s later).
+- 📡 A ride's time counts only while armed, and its speed graph has no gaps from pauses.
+- 📡 A running ride is written to flash at every disarm (not in the mode "end with DISARM"). If the ESP is switched off with the board, the ride is stored at the next start.
+
 ## [5.1.5] - 2026-12-12
 
 ### ➕ Added

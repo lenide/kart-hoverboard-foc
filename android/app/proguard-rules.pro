@@ -1,1 +1,3 @@
-# No reflection in this app - the default rules are enough.
+# osmdroid (map) uses reflection for its tile providers
+-keep class org.osmdroid.** { *; }
+-dontwarn org.osmdroid.**
