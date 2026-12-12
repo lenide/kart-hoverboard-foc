@@ -2,6 +2,12 @@
 
 Version numbers cover the whole package: 🛹 board firmware, 📡 LeTelemetryOS (ESP32) and 📱 the Android app.
 
+## [5.1.5] - 2026-12-12
+
+### ➕ Added
+- 🎛️ **Assign channels by moving them on the remote (web page and app).** Every channel choice has a LEARN button: tap it, then move the stick, flip the switch or press the button for that function. The channel that changed most (at least 300 µs) is selected, and SAVE stores it. Learning is refused while the kart is armed, because moving the sticks would drive it, and it gives up after 10 s if nothing moves far enough.
+- 📱 **All 16 remote channels in the app** (Setup → Remote channels), live as bars with the µs value and the function each channel is assigned to. The ESP sends them over Bluetooth 5 times per second only while that screen is open (`CH_WATCH:1`).
+
 ## [5.1.4] - 2026-12-12
 
 App only; the ESP firmware stays 5.1.3 and the board firmware is unchanged.

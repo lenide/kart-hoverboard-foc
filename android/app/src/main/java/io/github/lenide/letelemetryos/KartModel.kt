@@ -81,6 +81,8 @@ class KartModel {
     val livePower = mutableStateListOf<Double>()
     val liveVolt = mutableStateListOf<Double>()
     val liveX = mutableStateListOf<Double>()           // current (A) or board temperature (°C), see slow.proto
+    var channels by mutableStateOf<List<Int>>(emptyList())   // all 16 remote channels (µs), only while the app asks (CH_WATCH)
+    var channelsRc by mutableStateOf(false)
     var lastFastMs by mutableStateOf(0L)
     var exportJson: JSONObject? = null                 // set by an "export" reply, consumed by the UI
     var exportVersion by mutableIntStateOf(0)
@@ -152,6 +154,11 @@ class KartModel {
                 val v = d.optJSONArray("v") ?: JSONArray()
                 for (i in 0 until v.length()) traceAcc.add(v.optInt(i) / 2.0)
                 trace = id to ArrayList(traceAcc)
+            }
+            "ch" -> {
+                val c = d.optJSONArray("c") ?: JSONArray()
+                channels = (0 until c.length()).map { c.optInt(it) }
+                channelsRc = d.optInt("r") == 1
             }
             "export" -> { exportJson = d.optJSONObject("d"); exportVersion++ }
             "log" -> addLog(d.optString("t"))

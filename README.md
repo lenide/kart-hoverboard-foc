@@ -35,7 +35,7 @@ RadioMaster Pocket ──ELRS──▶ ER6 receiver ──CRSF──▶ ESP32 (L
 ### LeTelemetryOS (ESP32)
 - 📡 ELRS/CRSF input from the ER6, telemetry back to the radio (battery, speed)
 - ⏱️ Control loop on its own CPU core, independent of Wi-Fi and Bluetooth
-- 🌐 Web UI over its own Wi-Fi: live data, channel mapping, profiles, diagnostics, terminal, logs, OTA updates
+- 🌐 Web UI over its own Wi-Fi: live data, channel mapping (LEARN: move the stick or switch on the remote to assign it), profiles, diagnostics, terminal, logs, OTA updates
 - 🎚️ **Profile library**: up to 12 named profiles, any of them on the 3 positions of the profile switch
 - 📈 **Ride logger**: every ride with a speed graph, average and top speed
 - 💾 **Backup**: export and import all settings and profiles as JSON

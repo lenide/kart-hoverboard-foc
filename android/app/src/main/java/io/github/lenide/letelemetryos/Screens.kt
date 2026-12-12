@@ -438,14 +438,29 @@ fun SetupScreen(a: MainActivity) {
 @Composable
 private fun SetupCards(a: MainActivity, form: Form, armed: String?, onReboot: () -> Unit) {
     val m = a.model
+    val learn = remember { Learn() }
+    // the kart sends all 16 channels while this screen is open
+    // (keyed on the link state: after a reconnect the request is sent again - the ESP forgets it on disconnect)
+    DisposableEffect(a.linkState) {
+        if (a.linkState == BleLink.State.CONNECTED) a.sendQuiet("CH_WATCH:1")
+        onDispose { a.sendQuiet("CH_WATCH:0"); learn.key = null }
+    }
+    LaunchedEffect(m.channels) { learn.check(m.channels, m.fast.armed, form) }
+    fun learnFor(k: String): () -> Unit = { learn.start(k, m.channels, m.channelsRc, m.fast.armed) }
+    Card(tr("Remote channels (live)", "Fernsteuer-Kanaele (live)")) {
+        ChannelGrid(m.channels, m.channelsRc, form)
+        learn.msg?.let { Text(it, color = learn.msgColor, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp)) }
+            ?: Hint(tr("LEARN next to a function: tap it, then move that stick, flip the switch or press the button on the remote.",
+                       "LERNEN neben einer Funktion: antippen, dann den Stick bewegen, den Schalter umlegen oder den Knopf auf der Fernbedienung druecken."))
+    }
     Card(tr("Remote control", "Fernsteuerung")) {
         BoolRow(tr("Switch to the remote automatically when it connects", "Automatisch auf Fernsteuerung, wenn verbunden"), form, "autoRc")
-        ChRow(tr("Throttle", "Gas"), form, "chThr", false)
-        ChRow(tr("Steering", "Lenkung"), form, "chSteer", false)
-        ChRow(tr("Motor enable (ARM)", "Motor-Freigabe (ARM)"), form, "chArm", false)
-        ChRow(tr("Profile switch (3 positions)", "Profilschalter (3 Stufen)"), form, "chProf", true)
-        ChRow(tr("Brake / hold", "Bremse / Halten"), form, "chBrake", true)
-        ChRow(tr("Reverse switch", "Rueckwaertsschalter"), form, "chRev", true,
+        ChRow(tr("Throttle", "Gas"), form, "chThr", false, learn = learn, onLearn = learnFor("chThr"))
+        ChRow(tr("Steering", "Lenkung"), form, "chSteer", false, learn = learn, onLearn = learnFor("chSteer"))
+        ChRow(tr("Motor enable (ARM)", "Motor-Freigabe (ARM)"), form, "chArm", false, learn = learn, onLearn = learnFor("chArm"))
+        ChRow(tr("Profile switch (3 positions)", "Profilschalter (3 Stufen)"), form, "chProf", true, learn = learn, onLearn = learnFor("chProf"))
+        ChRow(tr("Brake / hold", "Bremse / Halten"), form, "chBrake", true, learn = learn, onLearn = learnFor("chBrake"))
+        ChRow(tr("Reverse switch", "Rueckwaertsschalter"), form, "chRev", true, learn = learn, onLearn = learnFor("chRev"), why =
               if (form.b("bidir")) tr("Throttle mode forward + reverse: the stick reverses directly, no switch needed.",
                                       "Gasmodus vor- und rueckwaerts: der Stick faehrt direkt rueckwaerts, kein Schalter noetig.") else null)
         PickRow(tr("Throttle mode", "Gasmodus"), listOf("0" to tr("Forward only", "Nur vorwaerts"), "1" to tr("Forward + reverse", "Vor + rueck")),
@@ -459,11 +474,11 @@ private fun SetupCards(a: MainActivity, form: Form, armed: String?, onReboot: ()
         })
     }
     Card(tr("Safety & extras", "Sicherheit & Zusatz")) {
-        ChRow(tr("Kill switch (emergency stop)", "Kill-Schalter (Notaus)"), form, "chKill", true)
-        ChRow(tr("Speed limit (pot)", "Speed-Limit (Poti)"), form, "chLim", true)
-        ChRow(tr("Speed limit on/off (switch)", "Tempolimit an/aus (Schalter)"), form, "chVlim", true, m.whySpeedLimit)
-        ChRow(tr("Aux 1: light", "Aux 1: Licht"), form, "chAux1", true)
-        ChRow(tr("Aux 2: horn", "Aux 2: Hupe"), form, "chAux2", true)
+        ChRow(tr("Kill switch (emergency stop)", "Kill-Schalter (Notaus)"), form, "chKill", true, learn = learn, onLearn = learnFor("chKill"))
+        ChRow(tr("Speed limit (pot)", "Speed-Limit (Poti)"), form, "chLim", true, learn = learn, onLearn = learnFor("chLim"))
+        ChRow(tr("Speed limit on/off (switch)", "Tempolimit an/aus (Schalter)"), form, "chVlim", true, m.whySpeedLimit, learn, learnFor("chVlim"))
+        ChRow(tr("Aux 1: light", "Aux 1: Licht"), form, "chAux1", true, learn = learn, onLearn = learnFor("chAux1"))
+        ChRow(tr("Aux 2: horn", "Aux 2: Hupe"), form, "chAux2", true, learn = learn, onLearn = learnFor("chAux2"))
         BoolRow(tr("Light on automatically while armed", "Licht automatisch an, wenn scharf"), form, "a1Auto")
         BoolRow(tr("Aux 1 inverted (active LOW)", "Aux 1 invertiert (aktiv LOW)"), form, "a1Inv")
         BoolRow(tr("Aux 2 inverted (active LOW)", "Aux 2 invertiert (aktiv LOW)"), form, "a2Inv")
@@ -607,6 +622,38 @@ fun RidesScreen(a: MainActivity) {
         }
     }
     if (askClear) Confirm(tr("Delete ALL saved rides?", "ALLE gespeicherten Fahrten loeschen?"), { a.send("RIDES_CLEAR"); sel = 0 }, { askClear = false })
+}
+
+/** All 16 remote channels as bars (988-2012 µs), with the function each one is assigned to in the form. */
+@Composable
+private fun ChannelGrid(ch: List<Int>, rcOk: Boolean, form: Form) {
+    if (ch.size < 16) { Hint(tr("Waiting for channel data ...", "Warte auf Kanaldaten ...")); return }
+    if (!rcOk) Text(tr("No signal from the remote - values are the failsafe defaults.", "Kein Signal von der Fernbedienung - Werte sind die Failsafe-Vorgaben."), color = CErr, fontSize = 11.sp)
+    val names = listOf(
+        "chThr" to tr("THROTTLE", "GAS"), "chSteer" to tr("STEER", "LENKUNG"), "chArm" to "ARM", "chProf" to tr("PROFILE", "PROFIL"),
+        "chBrake" to tr("BRAKE", "BREMSE"), "chRev" to tr("REVERSE", "RUECKW."), "chKill" to "KILL", "chLim" to "LIMIT",
+        "chVlim" to "KM/H", "chAux1" to tr("LIGHT", "LICHT"), "chAux2" to tr("HORN", "HUPE"),
+    )
+    for (row in 0 until 8) {
+        Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            for (col in 0..1) {
+                val i = row * 2 + col
+                val v = ch[i]
+                val fn = names.filter { form.i(it.first, 255) == i }.joinToString(" ") { it.second }
+                Column(Modifier.weight(1f)) {
+                    Row {
+                        Text("CH${i + 1}", color = CMuted, fontSize = 10.sp, fontFamily = Mono)
+                        Text(" $fn", color = CAccent, fontSize = 10.sp, fontFamily = Mono, maxLines = 1, modifier = Modifier.weight(1f))
+                        Text("$v", color = CText, fontSize = 10.sp, fontFamily = Mono)
+                    }
+                    val frac = ((v - 988) / 1024f).coerceIn(0f, 1f)
+                    Box(Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(CSurface2)) {
+                        Box(Modifier.fillMaxWidth(frac).height(6.dp).background(if (fn.isNotEmpty()) CAccent else CInfo))
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

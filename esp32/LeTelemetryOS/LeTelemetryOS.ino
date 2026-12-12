@@ -6,7 +6,7 @@
 #define ENABLE_CRSF_SPEED 1   // send speed to the radio as CRSF GPS frame (sensor "GSpd", km/h)
 
 #define FW_NAME    "LeTelemetryOS"
-#define FW_VERSION "5.1.3"
+#define FW_VERSION "5.1.5"
 
 #if !defined(ARDUINO_ARCH_ESP32)
 #error "LeTelemetryOS 5.x is for the ESP32 (board: ESP32 Dev Module / DOIT ESP32 DEVKIT V1). Use V4.4 for the ESP8266."
@@ -314,6 +314,7 @@ static volatile int      bleDiscReason = 0;
 static volatile bool     bleConnEvt = false, bleDiscEvt = false;   // handled in loop()
 static volatile uint16_t bleMtu = 23;
 static volatile uint16_t bleConnHandle = 0xFFFF;    // BLE_HS_CONN_HANDLE_NONE
+static bool bleChWatch = false;                      // app shows the channel view: send all 16 channels 5x/s
 static uint32_t bleRxLines = 0, bleTxMsgs = 0, bleTxFail = 0;
 
 // RX ring buffer: filled by the NimBLE host task, emptied by loop()
@@ -3287,6 +3288,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         <span id="rcFrameCnt" class="mono">0 PKTS</span>
       </div>
       <div class="ch-grid" id="chGrid"></div>
+      <div class="hint" id="learnMsg">LEARN next to a function: tap it, then move that stick, flip the switch or press the button on the remote. The channel that moves is picked; SAVE MAPPING keeps it.</div>
     </div>
 
     <div class="card">
@@ -3658,6 +3660,12 @@ function initUi() {
     let h = optional.indexOf(id) >= 0 ? '<option value="255">DISABLED</option>' : '';
     for (let i = 0; i < 16; i++) h += `<option value="${i}">CH ${i+1}</option>`;
     $(id).innerHTML = h;
+    // LEARN button next to every channel choice
+    const sel = $(id), w = document.createElement('div'), b = document.createElement('button');
+    w.style.cssText = 'display:flex;gap:6px;align-items:center';
+    sel.parentNode.insertBefore(w, sel); w.appendChild(sel);
+    b.className = 'btn'; b.id = 'L_' + id; b.textContent = 'LEARN'; b.onclick = () => learnCh(id);
+    w.appendChild(b);
   });
 
   setupTouchPad('padThr', 'knobThr', true);
@@ -3886,8 +3894,43 @@ function updateSlowTelemetry(d) {
   updateAvail();
 }
 
+/* ---------------- Channel learning ----------------
+   LEARN, then move the stick / flip the switch / press the button: the channel that changed most from the moment
+   LEARN was tapped (at least 300 us) is selected. Only the selection changes - SAVE MAPPING stores it. */
+let lastCh = null, learnId = null, learnBase = null, learnT0 = 0;
+function learnMsg(t, color) { const e = $('learnMsg'); e.textContent = t; e.style.color = color || ''; }
+function learnEnd() { if (learnId) $('L_' + learnId).textContent = 'LEARN'; learnId = null; }
+function learnCh(id) {
+  if (learnId === id) { learnEnd(); learnMsg('Learning cancelled.'); return; }
+  learnEnd();
+  if ($(id).disabled) { learnMsg('This function is not available right now (see the reason next to it).', '#f87171'); return; }
+  if (liveArmed) { learnMsg('Disarm first - moving the sticks while armed would drive the kart.', '#f87171'); return; }
+  if (!lastCh || !liveRc) { learnMsg('No signal from the remote - switch it on and wait for ELRS OK.', '#f87171'); return; }
+  learnId = id; learnBase = lastCh.slice(); learnT0 = Date.now();
+  $('L_' + id).textContent = 'MOVE IT';
+  learnMsg('Now move the stick, flip the switch or press the button for this function (10 s) ...', '#f59e0b');
+}
+function learnCheck(ch) {
+  if (!learnId) return;
+  if (liveArmed) { learnEnd(); learnMsg('Armed - learning stopped.', '#f87171'); return; }
+  let best = -1, bd = 0;
+  for (let i = 0; i < 16; i++) { const dd = Math.abs(ch[i] - learnBase[i]); if (dd > bd) { bd = dd; best = i; } }
+  if (bd >= 300) {
+    const sel = $(learnId);
+    sel.value = String(best);
+    learnEnd();
+    sel.style.outline = '2px solid #4ade80'; setTimeout(() => sel.style.outline = '', 2500);
+    learnMsg(`CH ${best + 1} selected - press SAVE MAPPING to keep it.`, '#4ade80');
+  } else if (Date.now() - learnT0 > 10000) {
+    learnEnd();
+    learnMsg('Nothing moved far enough - try again and move it all the way.', '#f87171');
+  }
+}
+
 function updateDebugTelemetry(d) {
   if (d.ch) {
+    lastCh = d.ch.slice();
+    learnCheck(d.ch);
     for (let i = 0; i < 16; i++) {
       setText('chv' + i, d.ch[i]);
       const scale = Math.max(0, Math.min(1, (d.ch[i] - 988) / 1024));
@@ -5146,6 +5189,10 @@ static void onWsEventLocked(uint8_t num, WStype_t type, uint8_t *payload, size_t
     }
   } else if (strncmp(msg, "TAB:", 4) == 0) {
     if (num != BLE_CLIENT_ID) state.uiActiveTab = (uint8_t)constrain(atoi(msg + 4), 0, 5);
+  } else if (strncmp(msg, "CH_WATCH:", 9) == 0) {
+#if ENABLE_BLE
+    if (num == BLE_CLIENT_ID) bleChWatch = atoi(msg + 9) != 0;
+#endif
   } else if (strcmp(msg, "GET_CFG") == 0) {
     sendConfigJson(num);
     sendProfilesJson(num);
@@ -5418,9 +5465,23 @@ static void bleService() {
     klog(bleSub ? "Bluetooth app subscribed - sending data" : "Bluetooth app connected");
   }
   bleTxDrain();
+  // Channel view / channel learning in the app: all 16 channels 5x per second while the app asks for them
+  // (the web page gets them in the "dbg" frame, which is too large for Bluetooth)
+  static uint32_t lastChMs = 0;
+  if (bleChWatch && bleConnected() && millis() - lastChMs >= 200) {
+    lastChMs = millis();
+    char b[180];
+    int n = snprintf(b, sizeof(b), "{\"type\":\"ch\",\"r\":%d,\"c\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u]}",
+                     state.rcConnected ? 1 : 0,
+                     rcChannels[0], rcChannels[1], rcChannels[2], rcChannels[3], rcChannels[4], rcChannels[5],
+                     rcChannels[6], rcChannels[7], rcChannels[8], rcChannels[9], rcChannels[10], rcChannels[11],
+                     rcChannels[12], rcChannels[13], rcChannels[14], rcChannels[15]);
+    bleSendLine(b, clampLen(n, sizeof(b)));
+  }
   if (bleDiscEvt) {
     bleDiscEvt = false;
     bleTxClear();
+    bleChWatch = false;
     CtrlLock l;
     uint8_t keep = (uint8_t)~(1u << BLE_CLIENT_ID);
     cfgReqMask &= keep; profReqMask &= keep; ridesReqMask &= keep; exportReqMask &= keep;

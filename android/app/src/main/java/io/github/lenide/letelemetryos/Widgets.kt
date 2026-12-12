@@ -169,9 +169,79 @@ fun PickRow(label: String, options: List<Pair<String, String>>, value: String, w
 fun channelOptions(optional: Boolean): List<Pair<String, String>> =
     (if (optional) listOf("255" to tr("OFF", "AUS")) else emptyList()) + (0 until 16).map { "$it" to "CH ${it + 1}" }
 
+/**
+ * Channel learning: LEARN, then move the stick / flip the switch / press the button on the remote. The channel that
+ * changed most since LEARN (at least 300 µs) goes into the form; SAVE stores it. Same rule as on the web page.
+ */
+class Learn {
+    var key by mutableStateOf<String?>(null)
+    var msg by mutableStateOf<String?>(null)
+    var msgColor by mutableStateOf(CMuted)
+    var picked by mutableStateOf<String?>(null)        // key that was just learned (highlighted)
+    private var base: List<Int> = emptyList()
+    private var t0 = 0L
+
+    fun start(k: String, channels: List<Int>, rcOk: Boolean, armed: Boolean) {
+        if (key == k) { key = null; say(tr("Learning cancelled.", "Lernen abgebrochen."), CMuted); return }
+        key = null
+        when {
+            armed -> say(tr("Disarm first - moving the sticks while armed would drive the kart.", "Erst entschaerfen - Stickbewegungen im scharfen Zustand wuerden das Kart fahren."), CErr)
+            channels.size < 16 || !rcOk -> say(tr("No signal from the remote - switch it on and wait for ELRS OK.", "Kein Signal von der Fernbedienung - einschalten und auf ELRS OK warten."), CErr)
+            else -> {
+                key = k; base = channels; t0 = System.currentTimeMillis(); picked = null
+                say(tr("Now move the stick, flip the switch or press the button for this function (10 s) ...",
+                       "Jetzt den Stick bewegen, den Schalter umlegen oder den Knopf fuer diese Funktion druecken (10 s) ..."), CAccent)
+            }
+        }
+    }
+
+    /** Called with every new channel frame; returns true when a channel was put into the form. */
+    fun check(channels: List<Int>, armed: Boolean, form: Form): Boolean {
+        val k = key ?: return false
+        if (armed) { key = null; say(tr("Armed - learning stopped.", "Scharf - Lernen gestoppt."), CErr); return false }
+        if (channels.size < 16 || base.size < 16) return false
+        var best = -1; var bd = 0
+        for (i in 0 until 16) { val dd = kotlin.math.abs(channels[i] - base[i]); if (dd > bd) { bd = dd; best = i } }
+        if (bd >= 300) {
+            form[k] = "$best"; key = null; picked = k
+            say(tr("CH ${best + 1} selected - press SAVE to keep it.", "CH ${best + 1} gewaehlt - mit SPEICHERN uebernehmen."), COk)
+            return true
+        }
+        if (System.currentTimeMillis() - t0 > 10_000) {
+            key = null
+            say(tr("Nothing moved far enough - try again and move it all the way.", "Nichts weit genug bewegt - nochmal versuchen und ganz durchbewegen."), CErr)
+        }
+        return false
+    }
+
+    private fun say(t: String, c: Color) { msg = t; msgColor = c }
+}
+
 @Composable
-fun ChRow(label: String, form: Form, key: String, optional: Boolean, why: String? = null) {
-    PickRow(label, channelOptions(optional), form[key], why) { form[key] = it }
+fun ChRow(label: String, form: Form, key: String, optional: Boolean, why: String? = null, learn: Learn? = null, onLearn: (() -> Unit)? = null) {
+    val on = why == null
+    var open by remember { mutableStateOf(false) }
+    val options = channelOptions(optional)
+    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp).alpha(if (on) 1f else 0.4f), verticalAlignment = Alignment.CenterVertically) {
+        Label(label, Modifier.weight(1f).padding(end = 6.dp))
+        if (learn != null && onLearn != null) {
+            val active = learn.key == key
+            OutlinedButton(onClick = onLearn, enabled = on, modifier = Modifier.padding(end = 6.dp),
+                           contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                Text(if (active) tr("MOVE IT", "BEWEGEN") else tr("LEARN", "LERNEN"), fontSize = 11.sp, color = if (active) CAccent else CText)
+            }
+        }
+        Box {
+            OutlinedButton(onClick = { open = true }, enabled = on,
+                           border = if (learn?.picked == key) androidx.compose.foundation.BorderStroke(2.dp, COk) else null) {
+                Text(options.firstOrNull { it.first == form[key] }?.second ?: form[key], fontSize = 12.sp, fontFamily = Mono, color = CText)
+            }
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                options.forEach { (k, t) -> DropdownMenuItem(text = { Text(t, fontFamily = Mono) }, onClick = { open = false; form[key] = k; learn?.picked = null }) }
+            }
+        }
+    }
+    Why(why)
 }
 
 /** A button: label, enabled, action. */
