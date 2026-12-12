@@ -209,6 +209,47 @@ fun Badge(text: String, color: Color) {
     )
 }
 
+/**
+ * General live chart: title with the current value on the left, min / max of the window on the right, a line
+ * scaled to the data (with zeroBased the scale starts at 0, e.g. power; without it the scale hugs the values,
+ * e.g. battery voltage, where 0.3 V of sag matters).
+ */
+@Composable
+fun LineChart(title: String, unit: String, values: List<Double>, color: Color, decimals: Int = 1,
+              zeroBased: Boolean = true, minSpan: Double = 1.0, height: Dp = 90.dp) {
+    fun fmt(v: Double) = String.format(java.util.Locale.US, "%.${decimals}f", v)
+    val lo0 = values.minOrNull() ?: 0.0
+    val hi0 = values.maxOrNull() ?: 0.0
+    Row(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 2.dp), verticalAlignment = Alignment.Bottom) {
+        Text(title, color = CMuted, fontSize = 11.sp, fontFamily = Mono)
+        Spacer(Modifier.width(8.dp))
+        Text(if (values.isEmpty()) "--" else fmt(values.last()) + " " + unit, color = color, fontSize = 15.sp, fontFamily = Mono, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.weight(1f))
+        if (values.isNotEmpty()) Text("min ${fmt(lo0)}  max ${fmt(hi0)}", color = CMuted, fontSize = 10.sp, fontFamily = Mono)
+    }
+    Canvas(
+        Modifier.fillMaxWidth().height(height).background(CBg, RoundedCornerShape(4.dp)).border(1.dp, CBorder, RoundedCornerShape(4.dp))
+    ) {
+        val w = size.width
+        val h = size.height
+        var lo = if (zeroBased) minOf(0.0, lo0) else lo0
+        var hi = hi0
+        if (hi - lo < minSpan) { val mid = (hi + lo) / 2; lo = if (zeroBased && lo >= 0) 0.0 else mid - minSpan / 2; hi = lo + minSpan }
+        val pad = (hi - lo) * 0.08
+        lo -= if (zeroBased && lo >= 0) 0.0 else pad; hi += pad
+        fun y(v: Double) = (h - 4f - ((v - lo) / (hi - lo)).toFloat() * (h - 8f))
+        for (k in 1..3) drawLine(Color(0x14FFFFFF), Offset(0f, h * k / 4f), Offset(w, h * k / 4f), 1f)
+        if (values.size >= 2) {
+            val p = Path()
+            values.forEachIndexed { i, v ->
+                val x = i.toFloat() / (values.size - 1) * w
+                if (i == 0) p.moveTo(x, y(v)) else p.lineTo(x, y(v))
+            }
+            drawPath(p, color, style = Stroke(width = 4f))
+        }
+    }
+}
+
 /** Speed line chart: values in km/h, optional average / top as dashed lines. */
 @Composable
 fun SpeedChart(values: List<Double>, avg: Double = 0.0, top: Double = 0.0, height: Dp = 140.dp) {

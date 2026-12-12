@@ -114,10 +114,14 @@ class BleLink(
         val dev: BluetoothDevice = manager?.adapter?.getRemoteDevice(address) ?: return
         setState(State.CONNECTING, tr("Connecting ... (attempt $attempt)", "Verbinde ... (Versuch $attempt)"))
         // a short pause after the scan: many phones fail with error 133 if the connection starts while scanning stops
+        // From the 3rd attempt on: autoConnect = true. Android then waits in the background until it sees the
+        // kart advertising and connects at that moment - slower, but it gets past the error-133 streaks that a
+        // direct connect runs into on many phones.
+        val auto = attempt >= 3
         main.postDelayed({
             if (wantAddress != address) return@postDelayed
-            gatt = dev.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE)
-            watchdog(12_000, tr("no answer from the kart", "keine Antwort vom Kart"))
+            gatt = dev.connectGatt(ctx, auto, gattCb, BluetoothDevice.TRANSPORT_LE)
+            watchdog(if (auto) 25_000 else 12_000, tr("no answer from the kart", "keine Antwort vom Kart"))
         }, 400)
     }
 
@@ -231,6 +235,8 @@ class BleLink(
                 if (status != BluetoothGatt.GATT_SUCCESS) { retry(tr("subscribe (code $status)", "Anmelden (Code $status)")); return@post }
                 step++                                             // disarms the last watchdog
                 attempt = 0
+                // fast connection interval: telemetry + log + ride lists fit through; the phone asks, not the ESP
+                try { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) } catch (_: Exception) { }
                 setState(State.CONNECTED, tr("Connected (MTU $mtu)", "Verbunden (MTU $mtu)"))
             }
         }

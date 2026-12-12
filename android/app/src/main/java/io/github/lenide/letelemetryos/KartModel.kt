@@ -77,7 +77,10 @@ class KartModel {
     var ridesTotalM by mutableStateOf(0L)
     var trace by mutableStateOf<Pair<Long, List<Double>>?>(null)   // ride id -> speeds (1/s)
     val log = mutableStateListOf<String>()
-    val liveSpeed = mutableStateListOf<Double>()       // last 120 s for the live chart
+    val liveSpeed = mutableStateListOf<Double>()       // last 120 s for the live charts (one value per second)
+    val livePower = mutableStateListOf<Double>()
+    val liveVolt = mutableStateListOf<Double>()
+    val liveX = mutableStateListOf<Double>()           // current (A) or board temperature (°C), see slow.proto
     var lastFastMs by mutableStateOf(0L)
     var exportJson: JSONObject? = null                 // set by an "export" reply, consumed by the UI
     var exportVersion by mutableIntStateOf(0)
@@ -87,7 +90,7 @@ class KartModel {
 
     fun reset() {
         fast = Fast(); slow = Slow(); cfg = null; lastFastMs = 0
-        liveSpeed.clear()
+        liveSpeed.clear(); livePower.clear(); liveVolt.clear(); liveX.clear()
     }
 
     fun addLog(t: String) {
@@ -158,8 +161,11 @@ class KartModel {
 
     fun sampleLive() {
         if (lastFastMs == 0L) return
-        liveSpeed.add(fast.speed)
-        if (liveSpeed.size > 120) liveSpeed.removeAt(0)
+        fun push(l: MutableList<Double>, v: Double) { l.add(v); if (l.size > 120) l.removeAt(0) }
+        push(liveSpeed, fast.speed)
+        push(livePower, fast.watt)
+        if (fast.volt > 1.0) push(liveVolt, fast.volt)      // 0 V = no board data yet, would squash the scale
+        push(liveX, fast.x)
     }
 
     // ---------------- config helpers ----------------

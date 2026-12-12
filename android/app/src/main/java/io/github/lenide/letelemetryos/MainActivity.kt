@@ -36,12 +36,16 @@ import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Timeline
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -88,7 +92,13 @@ class MainActivity : ComponentActivity() {
             this,
             onLine = { model.handle(it) },
             onState = { s, msg -> onLink(s, msg) },
-            onFound = { f -> if (found.none { it.address == f.address }) found.add(f) },
+            onFound = { f ->
+                val i = found.indexOfFirst { it.address == f.address }
+                if (i < 0) found.add(f) else found[i] = f                  // keep the signal strength current
+                // The first kart found is connected right away - before, the list only waited for a tap,
+                // and nothing said so ("I see dBm and the MAC, then nothing happens").
+                if (i < 0 && linkState == BleLink.State.SCANNING && f.name == "LeTelemetryOS") connect(f.address)
+            },
         )
         saveDoc = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
             val t = pendingSave
@@ -130,6 +140,10 @@ class MainActivity : ComponentActivity() {
 
     private fun onLink(s: BleLink.State, msg: String) {
         linkState = s
+        if (msg != linkMsg) {                // every connection step in the console - that is what to report when it fails
+            val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+            model.addLog("$t BT: $msg")
+        }
         linkMsg = msg
         if (s == BleLink.State.CONNECTED) {
             found.clear()
@@ -313,16 +327,24 @@ private fun ConnectBar(a: MainActivity) {
                 OutlinedButton(onClick = { a.disconnect() }) { Text(tr("DISCONNECT", "TRENNEN"), fontSize = 12.sp, color = CText) }
             }
         }
-        if (st != BleLink.State.CONNECTED) {
+        if (st == BleLink.State.IDLE || st == BleLink.State.SCANNING) {
             a.found.forEach { f ->
                 Row(
-                    Modifier.fillMaxWidth().clickable { a.connect(f.address) }.padding(vertical = 8.dp),
+                    Modifier.fillMaxWidth().clickable { a.connect(f.address) }.padding(vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(f.name, color = CText, fontSize = 14.sp, modifier = Modifier.weight(1f))
-                    Text("${f.rssi} dBm  ${f.address}", color = CMuted, fontSize = 11.sp, fontFamily = Mono)
+                    Column(Modifier.weight(1f)) {
+                        Text(f.name, color = CText, fontSize = 14.sp)
+                        Text("${f.rssi} dBm  ${f.address}", color = CMuted, fontSize = 11.sp, fontFamily = Mono)
+                    }
+                    Button(onClick = { a.connect(f.address) }, colors = ButtonDefaults.buttonColors(containerColor = CAccent, contentColor = Color(0xFF111111))) {
+                        Text(tr("CONNECT", "VERBINDEN"), fontSize = 12.sp)
+                    }
                 }
             }
+        }
+        if (st == BleLink.State.CONNECTING) {
+            LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 6.dp), color = CAccent, trackColor = CSurface2)
         }
     }
 }

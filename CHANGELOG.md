@@ -2,6 +2,22 @@
 
 Version numbers cover the whole package: 🛹 board firmware, 📡 LeTelemetryOS (ESP32) and 📱 the Android app.
 
+## [5.1.3] - 2026-12-12
+
+### 🐛 Fixed
+- 📡 **Bluetooth did not start at all (since 5.1.0).** It started last, after Wi-Fi and the 64 KB log buffer, and found only about 46 KB of free memory, too little for the Bluetooth stack. The kart was then invisible to every phone. Bluetooth now starts first (it needs about 37 KB), and the log buffer takes only what is left. If Bluetooth still fails, the log and the `status` command say so.
+- 📡 **Data over Bluetooth arrived in broken pieces.** The ESP marked the value as changed and overwrote it with the next piece before the radio had sent it, so pieces were doubled or lost and a line that hit a full buffer was cut off half-way. The app got almost no valid lines, which is why the graphs and the ride list stayed empty. Lines now go through a send queue and are sent whole or not at all. Checked from a PC: 44 of 44 lines valid, even with 20-byte pieces.
+- 🌐 **The firmware update kept asking for a password.** It wanted the user name `admin` and the Wi-Fi password, which nothing said. The update page now has a password field (the kart's Wi-Fi password), a progress bar and a clear message for a wrong password or a failed update.
+
+### 🔧 Changed
+- 📱 **The app connects by itself** as soon as the search finds the kart. Before, the list showed the kart with signal strength and address and waited for a tap that nothing asked for. Each kart in the list also has a CONNECT button, and a progress bar shows while connecting.
+- 📱 From the 3rd failed attempt on, Android waits in the background for the kart and connects as soon as it sees it, which gets past streaks of `code 133`. After connecting, the app asks for a fast connection interval itself (the ESP no longer asks, some phones dropped the link because of that).
+- 📱 Every connection step is written to the console with the time, so a failed connection can be reported.
+
+### ➕ Added
+- 📱 **Live graphs** in the Live tab for power, battery voltage and current (or board temperature), each for the last 2 minutes with min/max.
+- 📱 **Rides:** the speed graph of a ride opens right below the ride you tap (before, it appeared under the whole list), and the newest ride is opened at once.
+
 ## [5.1.2] - 2026-12-12
 
 ### 🐛 Fixed

@@ -127,6 +127,14 @@ fun LiveScreen(a: MainActivity) {
             Kpi("TRIP", f2(s.trip), "KM", Modifier.weight(1f))
             Kpi(tr("TOTAL", "GESAMT"), f1(s.odo), "KM", Modifier.weight(1f))
         }
+        Card(tr("Graphs (last 2 minutes)", "Graphen (letzte 2 Minuten)")) {
+            LineChart(tr("POWER", "LEISTUNG"), "W", m.livePower.toList(), CAccent, decimals = 0, minSpan = 100.0)
+            LineChart(tr("BATTERY", "AKKU"), "V", m.liveVolt.toList(), COk, decimals = 2, zeroBased = false, minSpan = 0.5)
+            if (s.proto == 0) LineChart(tr("CURRENT", "STROM"), "A", m.liveX.toList(), CErr, minSpan = 2.0)
+            else LineChart(tr("BOARD TEMP", "BOARD-TEMP"), "°C", m.liveX.toList(), CErr, zeroBased = false, minSpan = 5.0)
+            Hint(tr("Battery: watch how far the voltage drops under load - a big drop means a weak or empty pack.",
+                    "Akku: Wie weit die Spannung unter Last einbricht, zeigt den Zustand - starker Einbruch = schwacher oder leerer Akku."))
+        }
         Card(tr("Profile", "Profil")) {
             val why = m.whySlotButtons
             Row(Modifier.fillMaxWidth().alpha(if (why == null) 1f else 0.4f), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -528,6 +536,9 @@ fun RidesScreen(a: MainActivity) {
     var askClear by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { a.send("RIDES_GET") }
     LaunchedEffect(s.rideCount, s.rideOn) { if (!s.rideOn && s.rideCount != m.rides.size) a.send("RIDES_GET") }
+    // open the newest ride right away (the list comes newest first)
+    val newest = m.rides.firstOrNull()?.id
+    LaunchedEffect(newest) { if (sel == 0L && newest != null) { sel = newest; a.send("RIDE_GET:$newest") } }
     val inRide = tr("KM/H (MOVING)", "KM/H (IN FAHRT)")
     Scroll {
         Card(tr("Current ride", "Aktuelle Fahrt"), right = {
@@ -557,32 +568,23 @@ fun RidesScreen(a: MainActivity) {
             }
             Spacer(Modifier.height(8.dp))
             if (m.rides.isEmpty()) Hint(tr("No rides yet - a ride is saved after disarming (min. 30 m).", "Noch keine Fahrten - eine Fahrt wird nach dem Entschaerfen gespeichert (min. 30 m)."))
+            else Hint(tr("Tap a ride to see its speed graph.", "Tippe auf eine Fahrt, um ihren Geschwindigkeitsverlauf zu sehen."))
             m.rides.forEach { r ->
+                val open = r.id == sel
                 Row(
-                    Modifier.fillMaxWidth().background(if (r.id == sel) CSurface2 else Color.Transparent)
-                        .clickable { sel = r.id; a.send("RIDE_GET:${r.id}") }.padding(vertical = 8.dp, horizontal = 4.dp)
+                    Modifier.fillMaxWidth().background(if (open) CSurface2 else Color.Transparent, RoundedCornerShape(4.dp))
+                        .clickable { if (open) sel = 0 else { sel = r.id; a.send("RIDE_GET:${r.id}") } }
+                        .padding(vertical = 10.dp, horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     val st = TextStyle(fontSize = 11.sp, fontFamily = Mono, color = CText)
                     Text("#${r.id} ${date(r.epoch)}", style = st, modifier = Modifier.weight(1.8f))
                     Text("${f2(r.distM / 1000.0)} km", style = st, modifier = Modifier.weight(1.1f))
                     Text(dur(r.durS), style = st, modifier = Modifier.weight(0.9f))
-                    Text("Ø${f1(r.avg10 / 10.0)}", style = st, modifier = Modifier.weight(0.9f))
                     Text("▲${f1(r.top10 / 10.0)}", style = st, modifier = Modifier.weight(0.9f))
+                    Text(if (open) "▾" else "›", color = CAccent, fontSize = 16.sp)
                 }
-            }
-        }
-        val r = m.rides.firstOrNull { it.id == sel }
-        if (r != null) {
-            Card(tr("Ride", "Fahrt") + " #${r.id}") {
-                Text("${date(r.epoch)}  ·  ${f2(r.distM / 1000.0)} km  ·  ${dur(r.durS)}", color = CMuted, fontSize = 12.sp, fontFamily = Mono)
-                val t = m.trace
-                if (t != null && t.first == r.id) {
-                    SpeedChart(t.second, r.avg10 / 10.0, r.top10 / 10.0, 170.dp)
-                    Text(tr("— speed   - - average ", "— Geschwindigkeit   - - Schnitt ") + f1(r.avg10 / 10.0) + "   - - Top ${f1(r.top10 / 10.0)} km/h", color = CMuted, fontSize = 10.sp)
-                    if (t.second.isEmpty()) Hint(tr("No trace is stored for this ride any more (only the latest 20).", "Fuer diese Fahrt ist kein Verlauf mehr gespeichert (nur die neuesten 20)."))
-                } else {
-                    Hint(tr("Loading trace ...", "Lade Verlauf ..."))
-                }
+                if (open) RideDetail(m, r)       // the graph opens right below the tapped ride, not at the end of the list
             }
         }
         Card(tr("Storage", "Speicher")) {
@@ -593,6 +595,28 @@ fun RidesScreen(a: MainActivity) {
         }
     }
     if (askClear) Confirm(tr("Delete ALL saved rides?", "ALLE gespeicherten Fahrten loeschen?"), { a.send("RIDES_CLEAR"); sel = 0 }, { askClear = false })
+}
+
+@Composable
+private fun RideDetail(m: KartModel, r: Ride) {
+    Column(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 10.dp)) {
+        Text(
+            "${date(r.epoch)}  ·  ${f2(r.distM / 1000.0)} km  ·  ${dur(r.durS)}  ·  Ø${f1(r.avg10 / 10.0)} km/h",
+            color = CMuted, fontSize = 11.sp, fontFamily = Mono, modifier = Modifier.padding(vertical = 4.dp)
+        )
+        val t = m.trace
+        if (t != null && t.first == r.id) {
+            if (t.second.isEmpty()) {
+                Hint(tr("No trace is stored for this ride any more (only the latest 20).", "Fuer diese Fahrt ist kein Verlauf mehr gespeichert (nur die neuesten 20)."))
+            } else {
+                SpeedChart(t.second, r.avg10 / 10.0, r.top10 / 10.0, 170.dp)
+                Text(tr("— speed   - - average ", "— Geschwindigkeit   - - Schnitt ") + f1(r.avg10 / 10.0) + "   - - Top ${f1(r.top10 / 10.0)} km/h   ·   " +
+                     "${t.second.size} s", color = CMuted, fontSize = 10.sp)
+            }
+        } else {
+            Hint(tr("Loading graph ...", "Lade Verlauf ..."))
+        }
+    }
 }
 
 // ============================================================ CONSOLE

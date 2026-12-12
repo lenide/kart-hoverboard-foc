@@ -103,13 +103,13 @@ Or flash `hoverboard_VARIANT_USART.bin` from the release with the ST-Link tool. 
 4. Board **ESP32 Dev Module**, Partition Scheme **"Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS)"**. The `partitions.csv` in the sketch folder is used automatically; the menu choice only makes the size check pass.
 5. Upload
 
-**Without the Arduino IDE:** flash `LeTelemetryOS_full_0x0.bin` from the release at address 0x0, e.g. `esptool.py write_flash 0x0 LeTelemetryOS_full_0x0.bin`. Later updates work over Wi-Fi at `http://192.168.4.1/update` with `LeTelemetryOS_ota.bin`.
+**Without the Arduino IDE:** flash `LeTelemetryOS_full_0x0.bin` from the release at address 0x0, e.g. `esptool.py write_flash 0x0 LeTelemetryOS_full_0x0.bin`. Later updates work over Wi-Fi at `http://192.168.4.1/update` with `LeTelemetryOS_ota.bin`; the password on that page is the kart's Wi-Fi password.
 
 > [!IMPORTANT]
 > **Coming from Kart OS 5.0?** The partition table changed. Flash once over USB; this formats the storage and **resets all settings**. Write them down first with `dump` in the terminal.
 
 ### App
-Open `LeTelemetryOS.apk` from the release on your phone. You have to allow installing apps from unknown sources. Tap **CONNECT** and pick your kart; after that it reconnects automatically.
+Open `LeTelemetryOS.apk` from the release on your phone. You have to allow installing apps from unknown sources. Tap **CONNECT**; the app connects to the first kart it finds and reconnects automatically after that.
 
 **Building it yourself:** put JDK 17, Gradle 8.11.1 and the Android SDK (platform 35, build tools 35) into `%USERPROFILE%\Android` (`jdk-17…`, `gradle-8.11.1`, `sdk`), then run `android\build-apk.ps1`. The APK ends up in `android\app\build\outputs\apk\release\`.
 

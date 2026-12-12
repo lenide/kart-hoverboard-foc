@@ -6,7 +6,7 @@
 #define ENABLE_CRSF_SPEED 1   // send speed to the radio as CRSF GPS frame (sensor "GSpd", km/h)
 
 #define FW_NAME    "LeTelemetryOS"
-#define FW_VERSION "5.1.2"
+#define FW_VERSION "5.1.3"
 
 #if !defined(ARDUINO_ARCH_ESP32)
 #error "LeTelemetryOS 5.x is for the ESP32 (board: ESP32 Dev Module / DOIT ESP32 DEVKIT V1). Use V4.4 for the ESP8266."
@@ -313,6 +313,7 @@ static volatile bool     bleSub = false;     // the app has switched on notifica
 static volatile int      bleDiscReason = 0;
 static volatile bool     bleConnEvt = false, bleDiscEvt = false;   // handled in loop()
 static volatile uint16_t bleMtu = 23;
+static volatile uint16_t bleConnHandle = 0xFFFF;    // BLE_HS_CONN_HANDLE_NONE
 static uint32_t bleRxLines = 0, bleTxMsgs = 0, bleTxFail = 0;
 
 // RX ring buffer: filled by the NimBLE host task, emptied by loop()
@@ -324,7 +325,8 @@ class BleSrvCb : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer *s, NimBLEConnInfo &ci) override {
     // No connection-parameter request here: some phones drop the link if the peripheral asks for new
     // parameters while they are still discovering services. Nothing is sent until the app subscribes.
-    (void)s; (void)ci;
+    (void)s;
+    bleConnHandle = ci.getConnHandle();
     bleMtu = 23; bleSub = false; bleConn = true; bleConnEvt = true;
   }
   void onDisconnect(NimBLEServer *s, NimBLEConnInfo &ci, int reason) override {
@@ -339,6 +341,8 @@ class BleTxCb : public NimBLECharacteristicCallbacks {
   void onSubscribe(NimBLECharacteristic *c, NimBLEConnInfo &ci, uint16_t subValue) override {
     (void)c; (void)ci;
     bleSub = (subValue & 1) != 0;                                  // bit 0 = notifications on
+    // (no connection-parameter request from here: the app asks for a fast interval itself - some phones
+    //  drop the link when the peripheral asks)
     if (bleSub) bleConnEvt = true;                                 // loop() logs it and the app gets its first data
   }
 };
@@ -361,8 +365,15 @@ class BleRxCb : public NimBLECharacteristicCallbacks {
 
 static bool bleConnected() { return bleConn && bleSub && nusTx != nullptr; }
 
-static void bleStart() {
-  if (!NimBLEDevice::init(FW_NAME)) { klog("Bluetooth: init failed - running without Bluetooth"); return; }
+static bool     bleUp = false;            // Bluetooth started successfully
+static uint32_t bleHeapUsed = 0;
+
+static bool bleStart() {
+  if (!NimBLEDevice::init(FW_NAME)) {
+    klog("Bluetooth: init failed (free heap %u, largest block %u)", (unsigned)ESP.getFreeHeap(),
+         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    return false;
+  }
   NimBLEDevice::setMTU(247);
   NimBLEServer *srv = NimBLEDevice::createServer();
   srv->setCallbacks(new BleSrvCb());
@@ -379,27 +390,53 @@ static void bleStart() {
   adv->enableScanResponse(true);
   adv->addServiceUUID(svc->getUUID());
   adv->setName(FW_NAME);
-  if (!adv->start()) klog("Bluetooth: advertising failed to start");
+  if (!adv->start()) { klog("Bluetooth: advertising failed to start"); return false; }
+  return true;
 }
 
-// One message + '\n', split into notifications of (MTU - 3) bytes. A notification that finds no free
-// buffer is retried a few times (the radio sends ~4-6 per connection interval).
+// TX queue: whole lines go in (or a line is dropped whole when it is full), bleTxDrain() sends them out in
+// notifications of (MTU - 3) bytes as fast as the radio takes them. Until 5.1.2 a notification that found
+// no free buffer aborted the line half-way, and the next line was glued to the broken piece - the app got
+// almost no valid JSON, worst at MTU 23 (20-byte pieces).
+#define BLE_TX_BUF 6144
+static uint8_t  bleTx[BLE_TX_BUF];
+static uint16_t bleTxHead = 0, bleTxTail = 0;
+static portMUX_TYPE bleTxMux = portMUX_INITIALIZER_UNLOCKED;
+
+static void bleTxClear() { portENTER_CRITICAL(&bleTxMux); bleTxHead = bleTxTail = 0; portEXIT_CRITICAL(&bleTxMux); }
+
 static void bleSendLine(const char *buf, size_t len) {
   if (!bleConnected()) return;
-  uint16_t chunk = (uint16_t)((bleMtu > 23 ? bleMtu : 23) - 3);
-  static uint8_t tmp[247];
-  size_t pos = 0, total = len + 1;
-  while (pos < total && bleConn && bleSub) {
-    size_t n = total - pos;
-    if (n > chunk) n = chunk;
-    for (size_t i = 0; i < n; i++) tmp[i] = (pos + i < len) ? (uint8_t)buf[pos + i] : (uint8_t)'\n';
-    nusTx->setValue(tmp, n);
-    uint8_t tries = 0;
-    while (!nusTx->notify() && ++tries < 8) delay(4);
-    if (tries >= 8) { bleTxFail++; return; }
-    pos += n;
+  portENTER_CRITICAL(&bleTxMux);
+  size_t used = (size_t)((bleTxHead + BLE_TX_BUF - bleTxTail) % BLE_TX_BUF);
+  bool fits = (len + 1) <= (BLE_TX_BUF - 1 - used);
+  if (fits) {
+    for (size_t i = 0; i <= len; i++) {
+      bleTx[bleTxHead] = (i < len) ? (uint8_t)buf[i] : (uint8_t)'\n';
+      bleTxHead = (uint16_t)((bleTxHead + 1) % BLE_TX_BUF);
+    }
   }
-  bleTxMsgs++;
+  portEXIT_CRITICAL(&bleTxMux);
+  if (fits) bleTxMsgs++; else bleTxFail++;
+}
+
+// Called from loop(): sends queued bytes until the stack has no free notification buffer, then waits for
+// the next call (no delay() in loop).
+static void bleTxDrain() {
+  if (!bleConnected()) return;
+  static uint8_t tmp[247];
+  uint16_t chunk = (uint16_t)((bleMtu > 23 ? (bleMtu > 247 ? 247 : bleMtu) : 23) - 3);
+  for (uint8_t k = 0; k < 24; k++) {
+    uint16_t head = bleTxHead, tail = bleTxTail, n = 0;
+    while (tail != head && n < chunk) { tmp[n++] = bleTx[tail]; tail = (uint16_t)((tail + 1) % BLE_TX_BUF); }
+    if (!n) return;
+    // Value passed WITH the notification and to the one connection: notify() without data only marks the
+    // characteristic as changed, the stack reads the value later (already overwritten by the next piece ->
+    // duplicated and lost pieces) and it always reports success. This form copies the bytes now and
+    // returns false when no buffer is free.
+    if (!nusTx->notify(tmp, n, bleConnHandle)) return;   // no buffer free -> same bytes again next time
+    portENTER_CRITICAL(&bleTxMux); bleTxTail = tail; portEXIT_CRITICAL(&bleTxMux);
+  }
 }
 #else
 static bool bleConnected() { return false; }
@@ -894,7 +931,9 @@ static bool wsSendLine(int8_t client, const char *type, const char *line) {
 // liegt, ausserdem Dateien aelter als ext.logKeepDays (nur wenn die Uhrzeit bekannt ist - die schickt
 // das Handy bei jedem Verbinden).
 #define LOG_DIR           "/logs"
-#define PL_BUF_SIZE       (64 * 1024)
+#define PL_BUF_SIZE       (64 * 1024)    // RAM log buffer: at most this much ...
+#define PL_BUF_MIN        (8 * 1024)     // ... at least this much ...
+#define PL_HEAP_KEEP      (56 * 1024)    // ... and this much heap stays free for the running system
 #define PL_EVENT_RESERVE  4096           // so viel bleibt im Puffer immer fuer Ereignisse (Fahrdaten werden vorher verworfen)
 #define PL_FILE_MAX       (64 * 1024)
 #define PL_MAX_FILES      100
@@ -1072,9 +1111,18 @@ static void plInit(bool afterCrash) {
   for (int i = 0; i < n; i++) if (plList[i].no > mx) mx = plList[i].no;
   plFileNo = (mx >= 99999) ? 1 : mx + 1;
 
-  plBufSize = PL_BUF_SIZE;
+  // Adaptive size: keep PL_HEAP_KEEP free for the running system (web page, WebSocket clients, BLE
+  // messages). A fixed 64 KB left too little and made Bluetooth fail to start.
+  size_t freeH = ESP.getFreeHeap();
+  size_t blk   = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  size_t want  = freeH > PL_HEAP_KEEP ? freeH - PL_HEAP_KEEP : 0;
+  if (want > PL_BUF_SIZE) want = PL_BUF_SIZE;
+  if (want > blk) want = blk;
+  want &= ~(size_t)1023;
+  if (want < PL_BUF_MIN) want = PL_BUF_MIN;
+  plBufSize = want;
   plBuf = (char *)malloc(plBufSize);
-  if (!plBuf) { plBufSize = 24 * 1024; plBuf = (char *)malloc(plBufSize); }
+  if (!plBuf) { plBufSize = PL_BUF_MIN; plBuf = (char *)malloc(plBufSize); }
   if (!plBuf) plBufSize = 0;
 
   bool tailOk = (plTailMagic == PL_TAIL_MAGIC && plTailPos < PL_TAIL_SIZE);
@@ -2799,7 +2847,7 @@ static void execCommand(uint8_t num, const char *line) {
     tprintf("Wi-Fi: %u dBm, channel %u, %u client(s)", ext.wifiTxDbm, (unsigned)WiFi.channel(),
             (unsigned)WiFi.softAPgetStationNum());
 #if ENABLE_BLE
-    tprintf("Bluetooth: %s, MTU %u, %lu lines in, %lu messages out, %lu failed", bleConnected() ? "app connected" : "advertising",
+    tprintf("Bluetooth: %s, MTU %u, %lu lines in, %lu messages out, %lu failed", !bleUp ? "OFF (did not start)" : bleConnected() ? "app connected" : "advertising",
             (unsigned)bleMtu, (unsigned long)bleRxLines, (unsigned long)bleTxMsgs, (unsigned long)bleTxFail);
 #endif
     if (cfg.protoMode == PROTO_KART) {
@@ -5364,9 +5412,15 @@ static void onWsEventLocked(uint8_t num, WStype_t type, uint8_t *payload, size_t
 // ============================================================================
 #if ENABLE_BLE
 static void bleService() {
-  if (bleConnEvt) { bleConnEvt = false; klog(bleSub ? "Bluetooth app subscribed - sending data" : "Bluetooth app connected"); }
+  if (bleConnEvt) {
+    bleConnEvt = false;
+    if (bleSub) bleTxClear();                        // fresh start for a new subscriber
+    klog(bleSub ? "Bluetooth app subscribed - sending data" : "Bluetooth app connected");
+  }
+  bleTxDrain();
   if (bleDiscEvt) {
     bleDiscEvt = false;
+    bleTxClear();
     CtrlLock l;
     uint8_t keep = (uint8_t)~(1u << BLE_CLIENT_ID);
     cfgReqMask &= keep; profReqMask &= keep; ridesReqMask &= keep; exportReqMask &= keep;
@@ -5637,24 +5691,38 @@ static void handleLogClear() {
 }
 
 #if ENABLE_OTA
-// ---- Firmware update in the browser (/update, login admin + AP password) ----
-// Rejected while armed; while an upload runs, arming is blocked (otaActive).
+// ---- Firmware update in the browser (/update) ----
+// The password (= Wi-Fi password of the kart) is typed into the page and sent in the X-OTA-Pass header.
+// Until 5.1.2 this was an HTTP login (user "admin") that nobody knew about - the browser asked again and
+// again. Rejected while armed; while an upload runs, arming is blocked (otaActive).
 static bool otaAuthOk = false, otaRejected = false;
 
 static const char OTA_PAGE[] =
-  "<!DOCTYPE html><html><head><meta name=viewport content=\"width=device-width,initial-scale=1\">"
-  "<title>LeTelemetryOS update</title></head><body style=\"font-family:sans-serif;background:#111;color:#eee;padding:20px\">"
+  "<!DOCTYPE html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">"
+  "<title>LeTelemetryOS update</title><style>body{font-family:sans-serif;background:#111;color:#eee;padding:20px;max-width:560px}"
+  "input,button{font-size:16px;margin:6px 0;padding:8px;width:100%;box-sizing:border-box}button{background:#f59e0b;border:0;color:#111;font-weight:bold}"
+  "#bar{height:14px;background:#333;border-radius:4px;overflow:hidden}#fill{height:100%;width:0;background:#38bdf8}"
+  ".hint{color:#999;font-size:13px}</style></head><body>"
   "<h3>LeTelemetryOS - firmware update (ESP32)</h3>"
-  "<p>Arduino IDE: Sketch &rarr; Export compiled binary, then choose <b>LeTelemetryOS.ino.bin</b> "
-  "(not .bootloader.bin / .partitions.bin / .merged.bin). Kart must be disarmed.</p>"
-  "<form method=POST action=/update enctype=multipart/form-data>"
-  "<input type=file name=firmware accept=.bin><br><br><input type=submit value=UPDATE></form></body></html>";
+  "<p class=hint>File: <b>LeTelemetryOS_ota.bin</b> from the GitHub release, or in the Arduino IDE Sketch &rarr; "
+  "Export compiled binary &rarr; <b>LeTelemetryOS.ino.bin</b> (not bootloader / partitions / merged). The kart must be disarmed.</p>"
+  "<label>Password (the Wi-Fi password of the kart)</label><input id=pw type=password autocomplete=current-password>"
+  "<input id=f type=file accept=.bin><button id=go onclick=up()>UPDATE</button>"
+  "<div id=bar><div id=fill></div></div><p id=st></p>"
+  "<p class=hint><a href=/ style=color:#38bdf8>&larr; back</a></p>"
+  "<script>function up(){var f=document.getElementById('f').files[0],s=document.getElementById('st');"
+  "if(!f){s.textContent='Choose the .bin file first.';return}"
+  "var x=new XMLHttpRequest(),d=new FormData();d.append('firmware',f,f.name);x.open('POST','/update');"
+  "x.setRequestHeader('X-OTA-Pass',document.getElementById('pw').value);"
+  "x.upload.onprogress=function(e){if(e.lengthComputable){var p=Math.round(e.loaded*100/e.total);"
+  "document.getElementById('fill').style.width=p+'%';s.textContent='Uploading '+p+' %'}};"
+  "x.onload=function(){s.textContent=x.responseText;s.style.color=x.status==200?'#4ade80':'#f87171';"
+  "if(x.status==200)setTimeout(function(){location.href='/'},8000);else document.getElementById('go').disabled=false};"
+  "x.onerror=function(){s.textContent='Connection lost - if the upload was complete, the kart is restarting.';"
+  "document.getElementById('go').disabled=false};document.getElementById('go').disabled=true;x.send(d)}</script></body></html>";
 
 static void otaSetup() {
-  server.on("/update", HTTP_GET, []() {
-    if (!server.authenticate("admin", cfg.apPass)) return server.requestAuthentication();
-    server.send(200, "text/html", OTA_PAGE);
-  });
+  server.on("/update", HTTP_GET, []() { server.send(200, "text/html", OTA_PAGE); });
   server.on("/update", HTTP_POST,
     []() {                                           // after the upload
       if (otaRejected) {
@@ -5662,10 +5730,14 @@ static void otaSetup() {
         server.send(423, "text/plain", "ARMED - disarm before updating");
         return;
       }
-      if (!otaAuthOk) return server.requestAuthentication();
+      if (!otaAuthOk) {                              // no WWW-Authenticate header: the browser does not pop up a login
+        server.send(403, "text/plain", "Wrong password - it is the Wi-Fi password of the kart (default kart1234).");
+        return;
+      }
       bool ok = !Update.hasError();
       server.sendHeader("Connection", "close");
-      server.send(200, "text/plain", ok ? "Update OK - rebooting..." : "Update FAILED - see log");
+      server.send(ok ? 200 : 500, "text/plain", ok ? "Update OK - the kart restarts, this page reloads in a few seconds."
+                                                   : (String("Update FAILED: ") + Update.errorString()).c_str());
       if (ok) {
         klog("Firmware update OK - rebooting");
         plFlush();
@@ -5678,9 +5750,9 @@ static void otaSetup() {
     []() {                                           // upload chunks
       HTTPUpload &up = server.upload();
       if (up.status == UPLOAD_FILE_START) {
-        otaAuthOk   = server.authenticate("admin", cfg.apPass);
+        otaAuthOk   = server.header("X-OTA-Pass").equals(cfg.apPass);
         otaRejected = false;
-        if (!otaAuthOk) return;
+        if (!otaAuthOk) { klog("OTA rejected: wrong password"); return; }
         otaActive = true;                            // from now on no arming ...
         if (isArmed()) {                             // ... and never while armed
           otaActive   = false;
@@ -5755,8 +5827,17 @@ void setup() {
   esp_reset_reason_t rr = esp_reset_reason();
   updateBootLoop(rr);                  // before appendCrashLog() consumes the breadcrumbs
   appendCrashLog(rr);
-  plInit(isCrashReset(rr));            // log files: next number, RAM buffer, last lines before a crash
-  rideInit();                          // ride logger: summaries of the stored rides
+
+#if ENABLE_BLE
+  // Bluetooth FIRST: the BLE controller + NimBLE host need ~40-50 KB of heap in one go. Started last
+  // (5.1.0-5.1.2) it found only ~46 KB left after Wi-Fi and the 64 KB log buffer and failed to start.
+  // Before Wi-Fi also means the two radios calibrate one after the other, not at the same moment.
+  if (!safeMode) {
+    uint32_t h0 = ESP.getFreeHeap();
+    bleUp = bleStart();
+    bleHeapUsed = h0 - ESP.getFreeHeap();
+  }
+#endif
 
   // ELRS receiver: hardware UART1, RX GPIO18 / TX GPIO19, 1 KB RX buffer against CRSF drops
   crsfSerial.setRxBufferSize(1024);
@@ -5781,8 +5862,8 @@ void setup() {
 
   snprintf(pageEtag, sizeof(pageEtag), "\"%08lx\"",
            (unsigned long)fnv1a(__DATE__ __TIME__, sizeof(__DATE__ __TIME__)));
-  static const char *hdrKeys[] = { "If-None-Match" };
-  server.collectHeaders(hdrKeys, 1);
+  static const char *hdrKeys[] = { "If-None-Match", "X-OTA-Pass" };
+  server.collectHeaders(hdrKeys, 2);
   server.on("/", servePage);
   server.on("/favicon.ico", []() { server.send(204); });   // answer the browser request quietly
   server.on("/logs", HTTP_GET, handleLogList);
@@ -5800,10 +5881,16 @@ void setup() {
   // connections stay forever, occupy the client slots and block new connections.
   webSocket.enableHeartbeat(3000, 2500, 2);
 
-  // Bluetooth starts from loop() 2 s later: Wi-Fi and BLE calibrating their radios at the same moment
-  // draw the largest current peak of the whole boot (brownout risk on a weak 3.3 V supply).
+  // Log RAM buffer last: it takes what Bluetooth and Wi-Fi left over (adaptive size, see plInit)
+  plInit(isCrashReset(rr));            // log files: next number, RAM buffer, last lines before a crash
+  rideInit();                          // ride logger: summaries of the stored rides
 
   klog("Boot OK (ESP32, %s %s)  Reset: %s", FW_NAME, FW_VERSION, resetReasonName(rr));
+#if ENABLE_BLE
+  if (bleUp) klog("Bluetooth ready (%s), uses %lu bytes of heap", FW_NAME, (unsigned long)bleHeapUsed);
+  else if (!safeMode) klog("Bluetooth did NOT start (heap was %u) - app unavailable, web page still works",
+                           (unsigned)(ESP.getFreeHeap() + plBufSize));
+#endif
   if (isCrashReset(rr)) klog("CRASH before this boot: %s - see 'crashlog'", resetReasonName(rr));
   if (safeMode) klog("SAFE MODE: %lu crashes in a row right after boot - Bluetooth off, Wi-Fi 8 dBm. "
                      "Check the 3.3 V supply, then 'crashlog'. Normal again after the next clean restart.",
@@ -5854,14 +5941,6 @@ void loop() {
     lastDbgTelMs = broadcastDebugTelemetry() ? now - 250 : now;
   }
 
-#if ENABLE_BLE
-  static bool bleUp = false;
-  if (!bleUp && !safeMode && now > 2000) {
-    bleUp = true;
-    bleStart();                        // Bluetooth LE for the Android app (name = FW_NAME)
-    klog("Bluetooth ready (%s)", FW_NAME);
-  }
-#endif
   // 60 s without a crash: the boot-loop counter starts again from zero
   if (rtcLoopCount && now > 60000) rtcLoopCount = 0;
   bleService();                        // Bluetooth app: received commands
