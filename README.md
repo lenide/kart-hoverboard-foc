@@ -45,7 +45,7 @@ RadioMaster Pocket ──ELRS──▶ ER6 receiver ──CRSF──▶ ESP32 (L
 - Native app (Kotlin / Jetpack Compose), not a web app
 - Live view, profiles, all settings, rides with graphs, console, export and import
 - English by default, German under Setup → App → Language
-- 🧪 **Driving from the phone is a hidden developer option** (app and web page), off by default. Bluetooth and Wi-Fi can drop out or lag and a phone has no real kill switch, so use it only on a stand with the wheels in the air. To unlock it in the app, tap the version line in Setup 7 times, then turn on "Drive with the phone".
+- 🧪 **Driving from the phone is a hidden developer option** (app and web page), off by default. Bluetooth and Wi-Fi can drop out or lag and a phone has no real kill switch, so use it only on a stand with the wheels in the air. In the app: Setup → Developer options (at the bottom) → SHOW, then turn on "Drive with the phone". A DRIVE tab appears in the bottom bar.
 
 ---
 

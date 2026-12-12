@@ -2,6 +2,13 @@
 
 Version numbers cover the whole package: 🛹 board firmware, 📡 LeTelemetryOS (ESP32) and 📱 the Android app.
 
+## [5.1.4] - 2026-12-12
+
+App only; the ESP firmware stays 5.1.3 and the board firmware is unchanged.
+
+### 🔧 Changed
+- 📱 **The developer options are easy to find.** Setup now always ends with a "Developer options" card with a SHOW button (after a warning). Before, they only appeared after tapping the version line 7 times, and nothing said so. With "Drive with the phone" switched on, the card points to the DRIVE tab in the bottom bar.
+
 ## [5.1.3] - 2026-12-12
 
 ### 🐛 Fixed

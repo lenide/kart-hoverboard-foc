@@ -370,6 +370,7 @@ fun SetupScreen(a: MainActivity) {
     val form = remember { Form() }
     var askReboot by remember { mutableStateOf(false) }
     var askDev by remember { mutableStateOf(false) }
+    var askUnlock by remember { mutableStateOf(false) }
     var taps by remember { mutableIntStateOf(0) }
     LaunchedEffect(m.cfgVersion) {
         val c = m.cfg ?: return@LaunchedEffect
@@ -412,10 +413,21 @@ fun SetupScreen(a: MainActivity) {
                         "When on, a DRIVE tab appears (also on the web page). The setting is stored on the kart.",
                         "Nicht sicher genug fuer den normalen Betrieb: Bluetooth und WLAN koennen abbrechen oder verzoegern, ein Handy hat keinen echten Notaus. " +
                         "Wenn an, erscheint ein Tab FAHREN (auch auf der Webseite). Die Einstellung wird im Kart gespeichert."))
+                if (m.devDrive) Hint(tr("On: the DRIVE tab is in the bottom bar.", "An: Der Tab FAHREN ist unten in der Leiste."))
                 Buttons(Act(tr("HIDE DEVELOPER OPTIONS", "ENTWICKLEROPTIONEN AUSBLENDEN"), true) { a.unlockDev(false); taps = 0 }, primaryLast = false)
+            }
+        } else {
+            // Visible entry point (the 7 taps on the version line still work): before, nothing said the options existed
+            Card(tr("Developer options", "Entwickleroptionen")) {
+                Hint(tr("Hidden settings for testing, e.g. driving with the phone.", "Versteckte Einstellungen zum Testen, z. B. Fahren per Handy."))
+                Buttons(Act(tr("SHOW", "EINBLENDEN"), true) { askUnlock = true }, primaryLast = false)
             }
         }
     }
+    if (askUnlock) Confirm(
+        tr("Show the developer options?\n\nThey are meant for testing on a stand, not for normal riding.",
+           "Entwickleroptionen einblenden?\n\nSie sind zum Testen am Stand gedacht, nicht fuer den normalen Betrieb."),
+        { a.unlockDev(true) }, { askUnlock = false })
     if (askReboot) Confirm(tr("Restart the ESP now?", "ESP jetzt neu starten?"), { a.send("ACT:reboot") }, { askReboot = false })
     if (askDev) Confirm(
         tr("Allow driving with the phone?\n\nBluetooth and Wi-Fi can drop out or lag and the phone has no real kill switch. Use it only on a stand with the wheels in the air.",
