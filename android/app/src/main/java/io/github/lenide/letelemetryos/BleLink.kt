@@ -100,23 +100,37 @@ class BleLink(
     }
 
     // ---------------- connection ----------------
+    // Each step has a watchdog: a phone that silently hangs in a step (common with GATT error 133) is closed and
+    // the whole connection is tried again, and the status line says which step failed - that is what to report.
+    private var attempt = 0
+    private var step = 0                          // increases with every step; a watchdog only fires for its own step
+    private var noServiceCount = 0
+
     fun connect(address: String) {
         stopScan()
         closeGatt()
         wantAddress = address
+        attempt++
         val dev: BluetoothDevice = manager?.adapter?.getRemoteDevice(address) ?: return
-        setState(State.CONNECTING, tr("Connecting ...", "Verbinde ..."))
-        gatt = dev.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+        setState(State.CONNECTING, tr("Connecting ... (attempt $attempt)", "Verbinde ... (Versuch $attempt)"))
+        // a short pause after the scan: many phones fail with error 133 if the connection starts while scanning stops
+        main.postDelayed({
+            if (wantAddress != address) return@postDelayed
+            gatt = dev.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+            watchdog(12_000, tr("no answer from the kart", "keine Antwort vom Kart"))
+        }, 400)
     }
 
     fun disconnect() {
         wantAddress = null
+        attempt = 0
         closeGatt()
         setState(State.IDLE, tr("Disconnected", "Getrennt"))
     }
 
     private fun closeGatt() {
         main.removeCallbacksAndMessages(null)
+        step++
         gatt?.let { try { it.disconnect(); it.close() } catch (_: Exception) { } }
         gatt = null
         rxChar = null
@@ -126,53 +140,100 @@ class BleLink(
         mtu = 23
     }
 
+    /** Arms a timeout for the current step; a later step (or closeGatt) makes it harmless. */
+    private fun watchdog(ms: Long, what: String) {
+        val my = ++step
+        main.postDelayed({ if (step == my && state == State.CONNECTING) retry(what) }, ms)
+    }
+
+    private fun retry(why: String) {
+        val again = wantAddress
+        closeGatt()
+        if (again == null) { setState(State.IDLE, tr("Disconnected", "Getrennt")); return }
+        setState(State.CONNECTING, tr("Failed: $why - trying again ...", "Fehlgeschlagen: $why - neuer Versuch ..."))
+        main.postDelayed({ if (wantAddress == again) connect(again) }, 1500)
+    }
+
+    /** Clears Android's cached service list of this device (hidden API; harmless if missing). */
+    private fun refreshCache(g: BluetoothGatt) {
+        try { g.javaClass.getMethod("refresh").invoke(g) } catch (_: Exception) { }
+    }
+
+    private fun discover(g: BluetoothGatt) {
+        setState(State.CONNECTING, tr("Reading services ...", "Lese Dienste ..."))
+        watchdog(10_000, tr("service discovery", "Diensterkennung"))
+        if (!g.discoverServices()) retry(tr("service discovery did not start", "Diensterkennung startet nicht"))
+    }
+
     private val gattCb = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                main.post { g.requestMtu(247) }
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                main.post {
-                    val again = wantAddress
-                    closeGatt()
-                    if (again != null) {
-                        setState(State.CONNECTING, tr("Connection lost - reconnecting ...", "Verbindung verloren - verbinde neu ..."))
-                        main.postDelayed({ if (wantAddress == again) connect(again) }, 1500)
-                    } else {
-                        setState(State.IDLE, tr("Disconnected", "Getrennt"))
-                    }
+            main.post {
+                if (g != gatt) return@post                         // an old, already closed connection
+                if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                    setState(State.CONNECTING, tr("Connected - setting up ...", "Verbunden - richte ein ..."))
+                    val my = ++step
+                    main.postDelayed({ if (step == my && !g.requestMtu(247)) discover(g) }, 300)
+                    main.postDelayed({ if (step == my) discover(g) }, 3_000)   // no MTU answer: go on with 23 bytes
+                } else if (state == State.CONNECTED) {
+                    attempt = 0
+                    retry(tr("connection lost (code $status)", "Verbindung verloren (Code $status)"))
+                } else {
+                    retry(tr("connection refused (code $status)", "Verbindung abgelehnt (Code $status)"))
                 }
             }
         }
 
         override fun onMtuChanged(g: BluetoothGatt, newMtu: Int, status: Int) {
-            mtu = if (status == BluetoothGatt.GATT_SUCCESS) newMtu else 23
-            main.post { g.discoverServices() }
+            main.post {
+                if (g != gatt) return@post
+                mtu = if (status == BluetoothGatt.GATT_SUCCESS) newMtu else 23
+                discover(g)
+            }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            val svc = g.getService(NUS)
-            val tx = svc?.getCharacteristic(TX)
-            rxChar = svc?.getCharacteristic(RX)
-            if (tx == null || rxChar == null) {
-                main.post { setState(State.IDLE, tr("No LeTelemetryOS service found", "Kein LeTelemetryOS-Dienst gefunden")); disconnect() }
-                return
-            }
-            g.setCharacteristicNotification(tx, true)
-            val d = tx.getDescriptor(CCCD) ?: return
-            if (Build.VERSION.SDK_INT >= 33) {
-                g.writeDescriptor(d, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-            } else {
-                @Suppress("DEPRECATION")
-                d.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                @Suppress("DEPRECATION")
-                g.writeDescriptor(d)
+            main.post {
+                if (g != gatt) return@post
+                val svc = g.getService(NUS)
+                val tx = svc?.getCharacteristic(TX)
+                rxChar = svc?.getCharacteristic(RX)
+                if (tx == null || rxChar == null) {
+                    noServiceCount++
+                    refreshCache(g)                                // maybe an outdated cached service list
+                    if (noServiceCount >= 3) {
+                        noServiceCount = 0
+                        val msg = tr("No LeTelemetryOS service found (code $status)", "Kein LeTelemetryOS-Dienst gefunden (Code $status)")
+                        wantAddress = null; attempt = 0; closeGatt(); setState(State.IDLE, msg)
+                    } else {
+                        retry(tr("service not found (code $status)", "Dienst nicht gefunden (Code $status)"))
+                    }
+                    return@post
+                }
+                noServiceCount = 0
+                setState(State.CONNECTING, tr("Subscribing ...", "Melde an ..."))
+                watchdog(5_000, tr("notifications", "Benachrichtigungen"))
+                g.setCharacteristicNotification(tx, true)
+                val d = tx.getDescriptor(CCCD) ?: run { retry("CCCD"); return@post }
+                if (Build.VERSION.SDK_INT >= 33) {
+                    g.writeDescriptor(d, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    d.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    @Suppress("DEPRECATION")
+                    g.writeDescriptor(d)
+                }
             }
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
-            if (d.uuid == CCCD) setState(State.CONNECTED, tr("Connected (MTU $mtu)", "Verbunden (MTU $mtu)"))
+            main.post {
+                if (g != gatt || d.uuid != CCCD) return@post
+                if (status != BluetoothGatt.GATT_SUCCESS) { retry(tr("subscribe (code $status)", "Anmelden (Code $status)")); return@post }
+                step++                                             // disarms the last watchdog
+                attempt = 0
+                setState(State.CONNECTED, tr("Connected (MTU $mtu)", "Verbunden (MTU $mtu)"))
+            }
         }
-
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
             receive(value)
         }

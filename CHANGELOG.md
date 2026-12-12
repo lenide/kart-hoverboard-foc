@@ -2,6 +2,13 @@
 
 Version numbers cover the whole package: 🛹 board firmware, 📡 LeTelemetryOS (ESP32) and 📱 the Android app.
 
+## [5.1.2] - 2026-12-12
+
+### 🐛 Fixed
+- 📡📱 **The app could find the kart but not connect.** Right after a phone connected, the ESP already sent telemetry in 20-byte pieces, before the phone had read the services and switched on notifications. That flooded the link, and many phones gave up during service discovery. The ESP now sends nothing until the app has subscribed, and it no longer asks for new connection parameters in the middle of the setup.
+- 📱 The connection is now built step by step, with a timeout per step and automatic retries. The status line shows the step and the Android error code (for example `code 133`), so a failure can be traced. If the service list is missing, the app clears Android's cached copy and tries again.
+- 📡 If Bluetooth fails to start, the ESP logs it and keeps running without Bluetooth instead of crashing.
+
 ## [5.1.1] - 2026-12-11
 
 ### 🐛 Fixed
@@ -38,10 +45,60 @@ Version numbers cover the whole package: 🛹 board firmware, 📡 LeTelemetryOS
 - 🛹 E09 right after arming. The USART interrupt didn't check the IDLE flag, so every feedback frame that was sent cut the next command in two.
 
 ## [5.0.0] - 2026-12-09
-- 📡 Moved from the ESP8266 to the ESP32, with the control loop in its own task, OTA updates, a crash log and log files.
-- 🔗 KartLink v2 between the ESP32 and the board, with a watchdog emergency stop (E09) and the speed limit on the board.
-- 🔋 Battery current in the board's feedback.
+Sketch: `esp32/kart_telemetry_os/` in the release's source code. Board firmware at that time: [`90f41ab`](../../commit/90f41ab).
+
+- 📡 **Moved from the ESP8266 to the ESP32 DevKit V1.** The control loop runs in its own task on core 1 every 5 ms, with Wi-Fi, the web page and the WebSocket beside it, so a slow phone or a page download can no longer delay it. Hardware UARTs only (ELRS on Serial1, board on Serial2), no more SoftwareSerial.
+- 🔗 **KartLink v2**, a new protocol matched to this board firmware: a 12-byte command with sequence number, ARMED/E-STOP flags, speed limit and CRC16, and 20-byte feedback with current, temperature, board state and E-stop cause.
+- 🛑 **Board watchdog**: 3 anomalies in a row (missing, broken or out-of-sequence frame) while armed make the board brake fully by itself (E09). The kill switch now triggers this E-stop instead of only disarming.
+- 🚦 The km/h limit is applied by the board (torque limiter on its measured speed), so downhill braking goes through the regen limiter.
+- 🗒️ Log files at `http://<ESP-IP>/logs`, OTA updates and a crash log with the ESP32's reset reason.
+- 🔋 Board: battery current in the feedback.
 
 ## [4.4] - 2026-12-07
+Sketch: `esp8266/kart_telemetry_os/` in the release's source code. Board firmware at that time: [`af25fda`](../../commit/af25fda).
+
 - 🏁 Last ESP8266 version (Kart Telemetry OS).
+- 🚦 Real speed limit per profile (km/h, 0 = off), for example for a kids' profile. Switched with the profile switch, set in the web UI.
 - 🛹 Board: regen limiting by a voltage curve (41.0–41.8 V, 8 A), dissipative braking via d-current, and battery calibration.
+
+## [4.3] - 2026-12-06
+ESP8266 sketch only (the board firmware was not in this repository yet).
+
+- 🛡️ **Safety and stability.** Sending over WebSocket and HTTP never blocks the control loop any more (before, a bad phone Wi-Fi could stall it for up to 5 s while the board kept the old value).
+- 📶 CRSF: strict frame lengths and a glitch filter; a channel jump has to be confirmed by a second frame.
+- 🔌 Board TX at high baud rates without interrupts, so Wi-Fi interrupts can't corrupt bits.
+- ⏹️ Disarming sets the output to 0 at once (no brake ramp with leftover throttle). Web control only from the client that armed, and a disconnect means off at once.
+- 🔒 UART and OTA changes are locked while armed.
+- 📡 Wi-Fi: adjustable transmit power (fewer brownouts), selectable channel, dead WebSocket connections are found by ping, losing the router falls back to the own network.
+- 🌡️ EFeru board temperature fixed (always ×10), CRC auto-detect only after 3 hits.
+
+## [4.2] - 2026-12-05
+ESP8266 sketch only.
+
+- 🧯 **Crash log** (`crashlog` in the terminal): reset reason and uptime, kept across reboots.
+- 🏎️ Speed sent to the radio as a CRSF GPS frame (sensor "GSpd", km/h).
+- ↩️ The reverse switch is only accepted below 2 km/h.
+- ⚙️ OTA, AUX outputs and the CRSF speed can be switched off at compile time.
+
+## [4.1] - 2026-12-05
+ESP8266 sketch only.
+
+- ⚡ The web page is sent in small pieces, and the control loop and both UARTs keep running in between.
+- 🖥️ Terminal output goes through a queue, so it no longer delays the control loop. Main-loop stalls are counted.
+
+## [4.0] - 2026-12-05
+ESP8266 sketch only.
+
+- 💡 **AUX outputs**: light (GPIO5) and horn (GPIO4), only through a MOSFET, optocoupler or relay module.
+- 🖥️ **Terminal** in the web UI with `status`, `dump`, `get`/`set`, `help` and more, plus an event log.
+- 🎛️ Profiles, radio, UART and Wi-Fi settings editable in the web UI and the terminal; own network name and password.
+- 🔄 OTA update in the browser.
+
+## [3.1] - 2026-12-05
+ESP8266 sketch only. The oldest version that still exists.
+
+- 📡 ESP8266 (NodeMCU / Wemos D1 Mini) between an ELRS receiver (CRSF, RadioMaster ER6) and the hoverboard mainboard.
+- 🔗 Both board protocols: RoboDurden Gen2 (22/9 bytes, CRC16) and EFeru FOC (18/8 bytes, XOR), with CRC auto-detection.
+- 🎛️ 3 profiles with throttle/steering end values and expo, chosen with a switch on the remote.
+- 📱 Web UI over the ESP's own Wi-Fi, with live telemetry and driving from the phone.
+- 🔋 Battery telemetry back to the radio, error codes E01–E08 (board timeout, checksum, phone, failsafe, ARM lock, battery, temperature, loopback).

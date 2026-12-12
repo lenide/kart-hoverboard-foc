@@ -6,7 +6,7 @@
 #define ENABLE_CRSF_SPEED 1   // send speed to the radio as CRSF GPS frame (sensor "GSpd", km/h)
 
 #define FW_NAME    "LeTelemetryOS"
-#define FW_VERSION "5.1.1"
+#define FW_VERSION "5.1.2"
 
 #if !defined(ARDUINO_ARCH_ESP32)
 #error "LeTelemetryOS 5.x is for the ESP32 (board: ESP32 Dev Module / DOIT ESP32 DEVKIT V1). Use V4.4 for the ESP8266."
@@ -309,6 +309,8 @@ static bool bleSkipBroadcast = false;      // set around a message that BLE shou
 
 static NimBLECharacteristic *nusTx = nullptr;
 static volatile bool     bleConn = false;
+static volatile bool     bleSub = false;     // the app has switched on notifications (CCCD) - only then send to it
+static volatile int      bleDiscReason = 0;
 static volatile bool     bleConnEvt = false, bleDiscEvt = false;   // handled in loop()
 static volatile uint16_t bleMtu = 23;
 static uint32_t bleRxLines = 0, bleTxMsgs = 0, bleTxFail = 0;
@@ -320,15 +322,25 @@ static portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;
 
 class BleSrvCb : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer *s, NimBLEConnInfo &ci) override {
-    bleMtu = 23; bleConn = true; bleConnEvt = true;
-    s->updateConnParams(ci.getConnHandle(), 12, 24, 0, 400);        // 15-30 ms interval, 4 s timeout
+    // No connection-parameter request here: some phones drop the link if the peripheral asks for new
+    // parameters while they are still discovering services. Nothing is sent until the app subscribes.
+    (void)s; (void)ci;
+    bleMtu = 23; bleSub = false; bleConn = true; bleConnEvt = true;
   }
   void onDisconnect(NimBLEServer *s, NimBLEConnInfo &ci, int reason) override {
-    (void)s; (void)ci; (void)reason;
-    bleConn = false; bleDiscEvt = true;
+    (void)s; (void)ci;
+    bleConn = false; bleSub = false; bleDiscReason = reason; bleDiscEvt = true;
     NimBLEDevice::startAdvertising();
   }
   void onMTUChange(uint16_t mtu, NimBLEConnInfo &ci) override { (void)ci; bleMtu = mtu; }
+};
+
+class BleTxCb : public NimBLECharacteristicCallbacks {
+  void onSubscribe(NimBLECharacteristic *c, NimBLEConnInfo &ci, uint16_t subValue) override {
+    (void)c; (void)ci;
+    bleSub = (subValue & 1) != 0;                                  // bit 0 = notifications on
+    if (bleSub) bleConnEvt = true;                                 // loop() logs it and the app gets its first data
+  }
 };
 
 class BleRxCb : public NimBLECharacteristicCallbacks {
@@ -347,15 +359,16 @@ class BleRxCb : public NimBLECharacteristicCallbacks {
   }
 };
 
-static bool bleConnected() { return bleConn && nusTx != nullptr; }
+static bool bleConnected() { return bleConn && bleSub && nusTx != nullptr; }
 
 static void bleStart() {
-  NimBLEDevice::init(FW_NAME);
+  if (!NimBLEDevice::init(FW_NAME)) { klog("Bluetooth: init failed - running without Bluetooth"); return; }
   NimBLEDevice::setMTU(247);
   NimBLEServer *srv = NimBLEDevice::createServer();
   srv->setCallbacks(new BleSrvCb());
   NimBLEService *svc = srv->createService(NUS_SERVICE);
   nusTx = svc->createCharacteristic(NUS_TX_CHAR, NIMBLE_PROPERTY::NOTIFY);
+  nusTx->setCallbacks(new BleTxCb());
   NimBLECharacteristic *rx = svc->createCharacteristic(NUS_RX_CHAR, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
   rx->setCallbacks(new BleRxCb());
   srv->start();                        // NimBLE 2.x: starts all services
@@ -376,7 +389,7 @@ static void bleSendLine(const char *buf, size_t len) {
   uint16_t chunk = (uint16_t)((bleMtu > 23 ? bleMtu : 23) - 3);
   static uint8_t tmp[247];
   size_t pos = 0, total = len + 1;
-  while (pos < total && bleConn) {
+  while (pos < total && bleConn && bleSub) {
     size_t n = total - pos;
     if (n > chunk) n = chunk;
     for (size_t i = 0; i < n; i++) tmp[i] = (pos + i < len) ? (uint8_t)buf[pos + i] : (uint8_t)'\n';
@@ -5351,7 +5364,7 @@ static void onWsEventLocked(uint8_t num, WStype_t type, uint8_t *payload, size_t
 // ============================================================================
 #if ENABLE_BLE
 static void bleService() {
-  if (bleConnEvt) { bleConnEvt = false; klog("Bluetooth app connected"); }
+  if (bleConnEvt) { bleConnEvt = false; klog(bleSub ? "Bluetooth app subscribed - sending data" : "Bluetooth app connected"); }
   if (bleDiscEvt) {
     bleDiscEvt = false;
     CtrlLock l;
@@ -5369,7 +5382,7 @@ static void bleService() {
       klog("Driving app disconnected - disarmed");
     }
     if (state.webOwner == (int8_t)BLE_CLIENT_ID) state.webOwner = -1;
-    klog("Bluetooth app disconnected");
+    klog("Bluetooth app disconnected (reason 0x%03X)", (unsigned)bleDiscReason);
   }
   static char     line[BLE_RX_BUF];
   static uint16_t len = 0;
