@@ -5,7 +5,7 @@ plugins {
 }
 
 // Version from the CI (tag "v5.1.0" -> 5.1.0), local builds: 5.1.2-dev
-val appVersion: String = (System.getenv("APP_VERSION") ?: "5.2.0-dev").removePrefix("v")
+val appVersion: String = (System.getenv("APP_VERSION") ?: "5.2.1-dev").removePrefix("v")
 val appCode: Int = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
 
 android {

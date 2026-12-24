@@ -2,6 +2,25 @@
 
 Version numbers cover the whole package: 🛹 board firmware, 📡 LeTelemetryOS (ESP32) and 📱 the Android app.
 
+## [5.2.1] - 2026-12-24
+
+App only; the ESP firmware stays 5.2.0 and the board firmware is unchanged.
+
+### ➕ Added
+- ☑️ **Select several rides (app).** Hold a ride or tap SELECT. A bar at the bottom offers ALL / NONE, EMOJI, JOIN and DELETE.
+- 🧹 **CLEAN UP (app).** Finds rides shorter than a number of seconds (default 10) and / or without a name, with "one of them" or "both" when both are ticked. Rides with an emoji are kept unless you untick that. SELECT marks the matches in the list so you can check them first; DELETE removes them right away.
+- 🔗 **Join rides (app).** Two or more rides with a GPS route become one, in the order you set with ▲ ▼, with a name of their own and, if you want, the single rides deleted afterwards. The map draws no line between the parts, and the heat map does not count a stretch twice. The joined ride exists only in the app.
+- 🏷️ **Emoji in front of a ride's name (app).** 24 to pick from or your own from the keyboard, for one ride or all selected ones. It is stored in the app and in exported files; the kart and the web page keep the plain name.
+
+### 🔧 Changed
+- 📱 **New look: "pit wall".** Black, white and signal yellow, monospaced figures like a timing screen, sections with a yellow rule instead of boxes, thin lines between rows, square corners. The map is dark too, so the coloured route stands out.
+- 📱 Deleting a ride that is stored on the kart hides it in the app, because the kart can only delete all rides at once. Storage → SHOW HIDDEN KART RIDES brings them back. GPS routes in the app are really deleted.
+
+### 🐛 Fixed
+- 🗺️ **Holes in the route when zoomed out.** Points closer than 2 px were skipped, and in slow stretches the skipped time added up to a fake pause, so no line was drawn. Pauses are now checked between neighbouring points.
+- 🗺️ **Lines that jumped, flickered or vanished when zoomed in.** Segments ending far outside the screen are now cut at the edge before they are drawn.
+- 🗺️ **Missing map tiles at the highest zoom.** OpenStreetMap tiles end at zoom 19, so the map stops there. Tiles are scaled for high-density screens (readable streets), the map no longer paints over the bars above and below it, and the light-grey loading grid and the repeated worlds when zoomed far out are gone.
+
 ## [5.2.0] - 2026-12-12
 
 ### ➕ Added
