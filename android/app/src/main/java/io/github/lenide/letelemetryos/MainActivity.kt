@@ -77,6 +77,7 @@ class MainActivity : ComponentActivity() {
     }
 
     lateinit var tracks: TrackStore                          // rides with GPS route, stored in the app
+    lateinit var meta: RideMeta                              // emoji of kart-only rides, kart rides hidden in the app
     lateinit var rec: GpsRecorder
     var gpsEnabled by mutableStateOf(true)                  // record the phone GPS route of each ride
     private var svcOn = false
@@ -105,6 +106,7 @@ class MainActivity : ComponentActivity() {
             osmdroidTileCache = File(cacheDir, "osmdroid")
         }
         tracks = TrackStore(this).also { it.load() }
+        meta = RideMeta(this)
         rec = GpsRecorder(this, tracks)
         rec.kartKmh = { if (System.currentTimeMillis() - model.lastFastMs < 2000) model.fast.speed else null }
         gpsEnabled = prefs.getBoolean("gps", true)
@@ -375,6 +377,7 @@ fun App(a: MainActivity) {
     }
     Column(Modifier.fillMaxSize().background(CBg).safeDrawingPadding()) {
         ConnectBar(a)
+        Rule(CAccent, 2.dp)
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (tab) {
                 Tab.LIVE -> LiveScreen(a)
@@ -385,13 +388,14 @@ fun App(a: MainActivity) {
                 Tab.CONSOLE -> ConsoleScreen(a)
             }
         }
-        NavigationBar(containerColor = CSurface) {
+        Rule(CBorder)
+        NavigationBar(containerColor = CBg, tonalElevation = 0.dp) {
             tabs.forEach { (t, title, icon) ->
                 NavigationBarItem(
                     selected = tab == t, onClick = { tab = t },
                     icon = { Icon(icon, contentDescription = title) },
-                    label = { Text(title, fontSize = 11.sp, maxLines = 1) },
-                    colors = NavigationBarItemDefaults.colors(selectedIconColor = CAccent, selectedTextColor = CAccent, indicatorColor = CSurface2),
+                    label = { Text(title.uppercase(), fontSize = 10.sp, maxLines = 1, fontFamily = Mono, letterSpacing = 1.sp) },
+                    colors = NavigationBarItemDefaults.colors(selectedIconColor = CAccent, selectedTextColor = CAccent, indicatorColor = CSel, unselectedIconColor = CMuted, unselectedTextColor = CMuted),
                 )
             }
         }
@@ -402,7 +406,7 @@ fun App(a: MainActivity) {
 @Composable
 private fun ConnectBar(a: MainActivity) {
     val st = a.linkState
-    Column(Modifier.fillMaxWidth().background(CSurface).padding(horizontal = 12.dp, vertical = 8.dp)) {
+    Column(Modifier.fillMaxWidth().background(CBg).padding(horizontal = 12.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(
                 when (st) {
@@ -414,7 +418,7 @@ private fun ConnectBar(a: MainActivity) {
             )
             Spacer(Modifier.width(8.dp))
             Column(Modifier.weight(1f)) {
-                Text("LeTelemetryOS", color = CAccent, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text("LETELEMETRYOS", color = CText, fontWeight = FontWeight.Bold, fontSize = 14.sp, fontFamily = Mono, letterSpacing = 2.sp)
                 Text(a.linkMsg, color = CMuted, fontSize = 11.sp)
             }
             if (st == BleLink.State.IDLE || st == BleLink.State.SCANNING) {
@@ -435,7 +439,7 @@ private fun ConnectBar(a: MainActivity) {
                         Text(f.name, color = CText, fontSize = 14.sp)
                         Text("${f.rssi} dBm  ${f.address}", color = CMuted, fontSize = 11.sp, fontFamily = Mono)
                     }
-                    Button(onClick = { a.connect(f.address) }, colors = ButtonDefaults.buttonColors(containerColor = CAccent, contentColor = Color(0xFF111111))) {
+                    Button(onClick = { a.connect(f.address) }, colors = ButtonDefaults.buttonColors(containerColor = CAccent, contentColor = COnAccent)) {
                         Text(tr("CONNECT", "VERBINDEN"), fontSize = 12.sp)
                     }
                 }

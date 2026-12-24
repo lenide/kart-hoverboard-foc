@@ -1,6 +1,8 @@
 package io.github.lenide.letelemetryos
 
 import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.Point
 import android.view.MotionEvent
@@ -33,6 +35,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
@@ -94,16 +97,45 @@ private class HeatOverlay(val tracks: List<Track>, val maxKmh: Double, private v
         return b.latSouth <= v.latNorth && b.latNorth >= v.latSouth && b.lonWest <= v.lonEast && b.lonEast >= v.lonWest
     }
 
+    // drawing area: the view plus a margin for the line width (lines are clipped to it, see seg())
+    private var clipL = 0f
+    private var clipT = 0f
+    private var clipR = 0f
+    private var clipB = 0f
+
+    /**
+     * Draws a line clipped to the view (Liang-Barsky). Without it, zoomed in, a segment can end hundreds of
+     * thousands of pixels outside the screen - the GPU canvas then draws it wrong or not at all (lines that jump,
+     * flicker or vanish while panning).
+     */
+    private fun seg(c: Canvas, x0: Float, y0: Float, x1: Float, y1: Float, paint: Paint) {
+        val dx = x1 - x0
+        val dy = y1 - y0
+        var t0 = 0f
+        var t1 = 1f
+        for (k in 0..3) {                                  // left, right, top, bottom edge (no lambdas: runs per segment)
+            val p = when (k) { 0 -> -dx; 1 -> dx; 2 -> -dy; else -> dy }
+            val q = when (k) { 0 -> x0 - clipL; 1 -> clipR - x0; 2 -> y0 - clipT; else -> clipB - y0 }
+            if (p == 0f) { if (q < 0f) return; continue }
+            val r = q / p
+            if (p < 0f) { if (r > t1) return; if (r > t0) t0 = r }
+            else { if (r < t0) return; if (r < t1) t1 = r }
+        }
+        c.drawLine(x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy, paint)
+    }
+
     override fun draw(c: Canvas, mv: MapView, shadow: Boolean) {
         if (shadow) return
         val pj = mv.projection
         val view = mv.boundingBox
+        val m = 16f * density
+        clipL = -m; clipT = -m; clipR = mv.width + m; clipB = mv.height + m
         if (selTrack >= 0 && selTo > selFrom) {                       // selected section: white outline under the colours
             val g = geo[selTrack]
             pj.toPixels(g[selFrom], prev)
             for (i in selFrom + 1..selTo) {
                 pj.toPixels(g[i], pt)
-                c.drawLine(prev.x.toFloat(), prev.y.toFloat(), pt.x.toFloat(), pt.y.toFloat(), hl)
+                seg(c, prev.x.toFloat(), prev.y.toFloat(), pt.x.toFloat(), pt.y.toFloat(), hl)
                 prev.set(pt.x, pt.y)
             }
         }
@@ -112,18 +144,21 @@ private class HeatOverlay(val tracks: List<Track>, val maxKmh: Double, private v
             val g = geo[ti]
             val p = tracks[ti].points
             pj.toPixels(g[0], prev)
-            var prevT = p[0].t
+            var pause = false                                         // a pause since the last drawn point
             for (i in 1 until g.size) {
+                if (p[i].t - p[i - 1].t > 20.0) pause = true          // longer gap = a pause, no line across it
                 pj.toPixels(g[i], pt)
                 val dx = (pt.x - prev.x).toFloat()
                 val dy = (pt.y - prev.y).toFloat()
-                if (dx * dx + dy * dy < 4f && i < g.size - 1) continue  // closer than 2 px: skip (zoomed out)
-                if (p[i].t - prevT <= 20.0) {                         // longer gap = a pause, no line across it
+                // closer than 2 px: skip (zoomed out). The pause check above looks at neighbouring points, so
+                // skipped points no longer add up to a fake "pause" that left holes in slow stretches.
+                if (!pause && dx * dx + dy * dy < 4f && i < g.size - 1) continue
+                if (!pause) {
                     line.color = heatColor(p[i].kmh / maxKmh)
-                    c.drawLine(prev.x.toFloat(), prev.y.toFloat(), pt.x.toFloat(), pt.y.toFloat(), line)
+                    seg(c, prev.x.toFloat(), prev.y.toFloat(), pt.x.toFloat(), pt.y.toFloat(), line)
                 }
                 prev.set(pt.x, pt.y)
-                prevT = p[i].t
+                pause = false
             }
         }
         selCenter?.let { cg ->
@@ -254,23 +289,35 @@ fun RideMapScreen(title: String, tracks: List<Track>, onClose: () -> Unit) {
     }
 
     Column(Modifier.fillMaxSize().background(CBg)) {
-        Row(Modifier.fillMaxWidth().background(CSurface).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().background(CBg).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onClose) { Text(tr("‹ BACK", "‹ ZURUECK"), color = CAccent, fontSize = 12.sp) }
             Text(title, color = CText, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, modifier = Modifier.weight(1f))
         }
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+        Rule(CAccent, 2.dp)
+        // clipToBounds: the map view must not paint over the bars above / below while zooming or flinging
+        Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
                     MapView(ctx).apply {
                         setTileSource(TileSourceFactory.MAPNIK)
+                        isTilesScaledToDpi = true                  // readable streets / labels on high-density screens
                         setMultiTouchControls(true)
                         zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
+                        // no repeated worlds / grey band above and below the map when zoomed far out
+                        isHorizontalMapRepetitionEnabled = false
+                        isVerticalMapRepetitionEnabled = false
+                        setScrollableAreaLimitLatitude(MapView.getTileSystem().maxLatitude, MapView.getTileSystem().minLatitude, 0)
+                        // dark placeholder while tiles load instead of the light-grey grid
+                        overlayManager.tilesOverlay.setLoadingBackgroundColor(0xFF101010.toInt())
+                        overlayManager.tilesOverlay.setLoadingLineColor(0xFF181818.toInt())
+                        // dark map to go with the black app: tiles in grey, inverted and lifted a little, so the coloured route stands out
+                        overlayManager.tilesOverlay.setColorFilter(darkTiles())
                         minZoomLevel = 3.0
-                        maxZoomLevel = 20.0
+                        maxZoomLevel = 19.0                         // OSM tiles end at 19: beyond that tiles went missing
                         controller.setZoom(16.0)
                         overlays.add(overlay)
-                        overlays.add(CopyrightOverlay(ctx))
+                        overlays.add(CopyrightOverlay(ctx).apply { setTextColor(0xFF8C8C8C.toInt()) })
                         overlay.onTap = { x, y, mv ->
                             stats = pickSection(overlay, x, y, mv, density)
                             tapped = true
@@ -281,7 +328,7 @@ fun RideMapScreen(title: String, tracks: List<Track>, onClose: () -> Unit) {
                         addOnFirstLayoutListener { _, _, _, _, _ ->
                             if (all.size >= 2) {
                                 val b = BoundingBox.fromGeoPoints(all)
-                                if (b.latitudeSpan < 0.0005 && b.longitudeSpanWithDateLine < 0.0005) { controller.setZoom(18.0); controller.setCenter(b.centerWithDateLine) }
+                                if (b.latitudeSpan < 0.0005 && b.longitudeSpanWithDateLine < 0.0005) { controller.setZoom(18.5); controller.setCenter(b.centerWithDateLine) }
                                 else zoomToBoundingBox(b, false, (40 * density).toInt())
                             }
                         }
@@ -300,7 +347,7 @@ fun RideMapScreen(title: String, tracks: List<Track>, onClose: () -> Unit) {
                 },
             )
         }
-        Column(Modifier.fillMaxWidth().background(CSurface).padding(horizontal = 12.dp, vertical = 8.dp)) {
+        Column(Modifier.fillMaxWidth().background(CBg).padding(horizontal = 12.dp, vertical = 8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("0", color = CMuted, fontSize = 10.sp, fontFamily = Mono)
                 Spacer(Modifier.width(6.dp))
@@ -346,4 +393,12 @@ fun RideMapScreen(title: String, tracks: List<Track>, onClose: () -> Unit) {
             }
         }
     }
+}
+
+/** Grey, inverted OSM tiles: land ~ dark grey, roads darker, labels light. */
+private fun darkTiles(): ColorMatrixColorFilter {
+    val k = 1.6f
+    val off = k * 255f + 10f
+    val r = floatArrayOf(-k * 0.299f, -k * 0.587f, -k * 0.114f, 0f, off)
+    return ColorMatrixColorFilter(ColorMatrix(r + r + r + floatArrayOf(0f, 0f, 0f, 1f, 0f)))
 }

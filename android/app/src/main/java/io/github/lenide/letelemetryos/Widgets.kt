@@ -1,5 +1,6 @@
 package io.github.lenide.letelemetryos
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -20,6 +22,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -50,29 +54,53 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.json.JSONObject
 
-// ---------------- colours (same as the web page) ----------------
-val CBg = Color(0xFF0D0F12)
-val CSurface = Color(0xFF15181E)
-val CSurface2 = Color(0xFF1B2028)
-val CBorder = Color(0xFF2A303C)
-val CText = Color(0xFFE6E9EF)
-val CMuted = Color(0xFF8A93A3)
-val CAccent = Color(0xFFF59E0B)
-val COk = Color(0xFF22C55E)
-val CErr = Color(0xFFEF4444)
-val CInfo = Color(0xFF38BDF8)
+// ---------------- colours: "pit wall" look - black, white, signal yellow, thin rules instead of boxes ----------------
+val CBg = Color(0xFF000000)
+val CSurface = Color(0xFF0A0A0A)
+val CSurface2 = Color(0xFF161616)
+val CBorder = Color(0xFF2A2A2A)
+val CRule = Color(0xFF1E1E1E)          // row separators
+val CText = Color(0xFFFFFFFF)
+val CMuted = Color(0xFF8C8C8C)
+val CAccent = Color(0xFFFFD400)
+val COnAccent = Color(0xFF000000)
+val CSel = Color(0xFF1A1700)           // selected row (yellow on black, very dark)
+val COk = Color(0xFF2ECC71)
+val CErr = Color(0xFFFF3B30)
+val CInfo = Color(0xFF4FC3F7)
 val Mono = FontFamily.Monospace
+val Sharp = RoundedCornerShape(2.dp)
 
 @Composable
 fun AppTheme(content: @Composable () -> Unit) {
+    val base = Typography()
+    fun TextStyle.mono() = copy(fontFamily = Mono)
     MaterialTheme(
         colorScheme = darkColorScheme(
-            primary = CAccent, onPrimary = Color(0xFF111111), secondary = CInfo,
+            primary = CAccent, onPrimary = COnAccent, secondary = CInfo, tertiary = CAccent,
             background = CBg, onBackground = CText, surface = CSurface, onSurface = CText,
-            surfaceVariant = CSurface2, onSurfaceVariant = CMuted, outline = CBorder, error = CErr,
+            surfaceVariant = CSurface2, onSurfaceVariant = CMuted, outline = CBorder, outlineVariant = CRule, error = CErr,
+            surfaceContainerLowest = CBg, surfaceContainerLow = CSurface, surfaceContainer = CSurface,
+            surfaceContainerHigh = Color(0xFF111111), surfaceContainerHighest = CSurface2,
+            primaryContainer = CSel, onPrimaryContainer = CAccent, secondaryContainer = CSel, onSecondaryContainer = CAccent,
         ),
+        // everything in a monospaced face, like a timing screen
+        typography = Typography(
+            displayLarge = base.displayLarge.mono(), displayMedium = base.displayMedium.mono(), displaySmall = base.displaySmall.mono(),
+            headlineLarge = base.headlineLarge.mono(), headlineMedium = base.headlineMedium.mono(), headlineSmall = base.headlineSmall.mono(),
+            titleLarge = base.titleLarge.mono(), titleMedium = base.titleMedium.mono(), titleSmall = base.titleSmall.mono(),
+            bodyLarge = base.bodyLarge.mono(), bodyMedium = base.bodyMedium.mono(), bodySmall = base.bodySmall.mono(),
+            labelLarge = base.labelLarge.mono(), labelMedium = base.labelMedium.mono(), labelSmall = base.labelSmall.mono(),
+        ),
+        shapes = Shapes(extraSmall = Sharp, small = Sharp, medium = Sharp, large = RoundedCornerShape(3.dp), extraLarge = RoundedCornerShape(4.dp)),
         content = content,
     )
+}
+
+/** Thin horizontal rule (separates rows and sections). */
+@Composable
+fun Rule(color: Color = CRule, thick: Dp = 1.dp) {
+    Box(Modifier.fillMaxWidth().height(thick).background(color))
 }
 
 /** Editable copy of settings: values as text, loaded from the ESP, sent with a save button. */
@@ -92,15 +120,15 @@ class Form {
 
 @Composable
 fun Card(title: String, right: (@Composable () -> Unit)? = null, content: @Composable ColumnScope.() -> Unit) {
-    Column(
-        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 5.dp)
-            .background(CSurface, RoundedCornerShape(6.dp)).border(1.dp, CBorder, RoundedCornerShape(6.dp))
-            .padding(12.dp)
-    ) {
-        Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(title.uppercase(), color = CMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+    // a section: bold spaced title on a yellow rule, no box around it
+    Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 8.dp)) {
+        Row(Modifier.fillMaxWidth().padding(bottom = 4.dp).heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(title.uppercase(), color = CText, fontSize = 12.sp, fontFamily = Mono, fontWeight = FontWeight.Bold,
+                 letterSpacing = 2.sp, modifier = Modifier.weight(1f))
             right?.invoke()
         }
+        Rule(CAccent, 2.dp)
+        Spacer(Modifier.height(8.dp))
         content()
     }
 }
@@ -252,9 +280,14 @@ fun Buttons(vararg items: Act, primaryLast: Boolean = true) {
     Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
         items.forEachIndexed { i, (t, en, act) ->
             if (primaryLast && i == items.lastIndex) {
-                Button(onClick = act, enabled = en, colors = ButtonDefaults.buttonColors(containerColor = CAccent, contentColor = Color(0xFF111111))) { Text(t, fontSize = 12.sp) }
+                Button(onClick = act, enabled = en, shape = Sharp,
+                       colors = ButtonDefaults.buttonColors(containerColor = CAccent, contentColor = COnAccent, disabledContainerColor = CSurface2, disabledContentColor = CMuted)) {
+                    Text(t, fontSize = 12.sp, fontFamily = Mono, fontWeight = FontWeight.Bold)
+                }
             } else {
-                OutlinedButton(onClick = act, enabled = en) { Text(t, fontSize = 12.sp, color = if (en) CText else CMuted) }
+                OutlinedButton(onClick = act, enabled = en, shape = Sharp, border = BorderStroke(1.dp, if (en) Color(0xFF555555) else CBorder)) {
+                    Text(t, fontSize = 12.sp, fontFamily = Mono, color = if (en) CText else CMuted)
+                }
             }
         }
     }
@@ -262,12 +295,13 @@ fun Buttons(vararg items: Act, primaryLast: Boolean = true) {
 
 @Composable
 fun Kpi(label: String, value: String, sub: String, modifier: Modifier, color: Color = CText) {
-    Column(
-        modifier.background(CSurface2, RoundedCornerShape(4.dp)).border(1.dp, CBorder, RoundedCornerShape(4.dp)).padding(9.dp)
-    ) {
-        Text(label, color = CMuted, fontSize = 10.sp)
-        Text(value, color = color, fontSize = 21.sp, fontFamily = Mono, fontWeight = FontWeight.Bold)
-        Text(sub, color = CMuted, fontSize = 10.sp, fontFamily = Mono)
+    // plain figure on black with a thin rule under it, like a timing column
+    Column(modifier.padding(vertical = 2.dp)) {
+        Text(label, color = CMuted, fontSize = 10.sp, fontFamily = Mono, letterSpacing = 1.sp, maxLines = 1)
+        Text(value, color = color, fontSize = 24.sp, fontFamily = Mono, fontWeight = FontWeight.Bold, maxLines = 1)
+        Text(sub, color = CMuted, fontSize = 10.sp, fontFamily = Mono, maxLines = 1)
+        Spacer(Modifier.height(4.dp))
+        Rule()
     }
 }
 
@@ -275,7 +309,7 @@ fun Kpi(label: String, value: String, sub: String, modifier: Modifier, color: Co
 fun Badge(text: String, color: Color) {
     Text(
         text, color = color, fontSize = 11.sp, fontFamily = Mono,
-        modifier = Modifier.border(1.dp, color, RoundedCornerShape(3.dp)).padding(horizontal = 7.dp, vertical = 2.dp)
+        modifier = Modifier.border(1.dp, color, Sharp).padding(horizontal = 7.dp, vertical = 2.dp)
     )
 }
 
@@ -298,7 +332,7 @@ fun LineChart(title: String, unit: String, values: List<Double>, color: Color, d
         if (values.isNotEmpty()) Text("min ${fmt(lo0)}  max ${fmt(hi0)}", color = CMuted, fontSize = 10.sp, fontFamily = Mono)
     }
     Canvas(
-        Modifier.fillMaxWidth().height(height).background(CBg, RoundedCornerShape(4.dp)).border(1.dp, CBorder, RoundedCornerShape(4.dp))
+        Modifier.fillMaxWidth().height(height).background(CSurface).border(1.dp, CBorder)
     ) {
         val w = size.width
         val h = size.height
@@ -308,7 +342,7 @@ fun LineChart(title: String, unit: String, values: List<Double>, color: Color, d
         val pad = (hi - lo) * 0.08
         lo -= if (zeroBased && lo >= 0) 0.0 else pad; hi += pad
         fun y(v: Double) = (h - 4f - ((v - lo) / (hi - lo)).toFloat() * (h - 8f))
-        for (k in 1..3) drawLine(Color(0x14FFFFFF), Offset(0f, h * k / 4f), Offset(w, h * k / 4f), 1f)
+        for (k in 1..3) drawLine(Color(0x1FFFFFFF), Offset(0f, h * k / 4f), Offset(w, h * k / 4f), 1f)
         if (values.size >= 2) {
             val p = Path()
             values.forEachIndexed { i, v ->
@@ -324,7 +358,7 @@ fun LineChart(title: String, unit: String, values: List<Double>, color: Color, d
 @Composable
 fun SpeedChart(values: List<Double>, avg: Double = 0.0, top: Double = 0.0, height: Dp = 140.dp) {
     Canvas(
-        Modifier.fillMaxWidth().height(height).background(CBg, RoundedCornerShape(4.dp)).border(1.dp, CBorder, RoundedCornerShape(4.dp))
+        Modifier.fillMaxWidth().height(height).background(CSurface).border(1.dp, CBorder)
     ) {
         val w = size.width
         val h = size.height
@@ -333,7 +367,7 @@ fun SpeedChart(values: List<Double>, avg: Double = 0.0, top: Double = 0.0, heigh
         val step = if (maxV > 40) 10.0 else 5.0
         var g = step
         while (g < maxV) {
-            drawLine(Color(0x14FFFFFF), Offset(0f, y(g)), Offset(w, y(g)), 1f)
+            drawLine(Color(0x1FFFFFFF), Offset(0f, y(g)), Offset(w, y(g)), 1f)
             g += step
         }
         if (values.size >= 2) {
@@ -342,10 +376,10 @@ fun SpeedChart(values: List<Double>, avg: Double = 0.0, top: Double = 0.0, heigh
                 val x = i.toFloat() / (values.size - 1) * w
                 if (i == 0) p.moveTo(x, y(v)) else p.lineTo(x, y(v))
             }
-            drawPath(p, CInfo, style = Stroke(width = 4f))
+            drawPath(p, CAccent, style = Stroke(width = 4f))
         }
         val dash = PathEffect.dashPathEffect(floatArrayOf(14f, 10f))
-        if (avg > 0) drawLine(CAccent, Offset(0f, y(avg)), Offset(w, y(avg)), 2f, pathEffect = dash)
+        if (avg > 0) drawLine(CText, Offset(0f, y(avg)), Offset(w, y(avg)), 2f, pathEffect = dash)
         if (top > 0) drawLine(CErr, Offset(0f, y(top)), Offset(w, y(top)), 2f, pathEffect = dash)
     }
     Spacer(Modifier.height(4.dp))

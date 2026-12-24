@@ -1,6 +1,9 @@
 package io.github.lenide.letelemetryos
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -15,6 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -36,6 +40,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -58,11 +63,11 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
-private fun f1(v: Double) = String.format(Locale.US, "%.1f", v)
-private fun f2(v: Double) = String.format(Locale.US, "%.2f", v)
-private fun dur(s: Int): String = if (s >= 3600) String.format(Locale.US, "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+internal fun f1(v: Double) = String.format(Locale.US, "%.1f", v)
+internal fun f2(v: Double) = String.format(Locale.US, "%.2f", v)
+internal fun dur(s: Int): String = if (s >= 3600) String.format(Locale.US, "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
                                    else String.format(Locale.US, "%d:%02d", s / 60, s % 60)
-private fun date(ep: Long): String = if (ep <= 0) tr("no clock", "ohne Uhrzeit")
+internal fun date(ep: Long): String = if (ep <= 0) tr("no clock", "ohne Uhrzeit")
     else if (Lang.de) SimpleDateFormat("dd.MM.yy HH:mm", Locale.GERMANY).format(Date(ep * 1000))
     else SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(ep * 1000))
 
@@ -143,7 +148,7 @@ fun LiveScreen(a: MainActivity) {
                     val act = f.slot == i
                     Button(
                         onClick = { a.send("SET_PROF:$i") }, enabled = why == null, modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = if (act) CAccent else CSurface2, contentColor = if (act) Color(0xFF111111) else CText),
+                        colors = ButtonDefaults.buttonColors(containerColor = if (act) CAccent else CSurface2, contentColor = if (act) COnAccent else CText),
                     ) { Text("P${i + 1}\n$nm", fontSize = 11.sp, maxLines = 2) }
                 }
             }
@@ -218,7 +223,7 @@ fun DriveScreen(a: MainActivity) {
                     Button(
                         onClick = { enabled = false; a.send("SET_SRC:$i") }, modifier = Modifier.weight(1f),
                         enabled = connected && m.devDrive && !f.armed,
-                        colors = ButtonDefaults.buttonColors(containerColor = if (act) CAccent else CSurface2, contentColor = if (act) Color(0xFF111111) else CText),
+                        colors = ButtonDefaults.buttonColors(containerColor = if (act) CAccent else CSurface2, contentColor = if (act) COnAccent else CText),
                     ) { Text(label, fontSize = 12.sp) }
                 }
             }
@@ -556,7 +561,7 @@ private fun SetupCards(a: MainActivity, form: Form, armed: String?, onReboot: ()
 
 // ============================================================ RIDES
 /** One row of the ride list: a ride on the kart (with the phone's GPS route when there is one), or one only in the app. */
-class RideItem(val esp: Ride?, val track: Track?) {
+class RideItem(val esp: Ride?, val track: Track?, emojis: Map<String, String>) {
     val key: String = if (esp != null) "e${esp.id}" else "t${track?.file}"
     val start: Long = esp?.epoch?.takeIf { it > 0 } ?: track?.start ?: 0
     val name: String = esp?.name?.takeIf { it.isNotEmpty() } ?: track?.name ?: ""
@@ -566,18 +571,63 @@ class RideItem(val esp: Ride?, val track: Track?) {
     val top10: Int = esp?.top10 ?: track?.top10 ?: 0
     val avg10: Int = esp?.avg10 ?: track?.avg10 ?: 0
     val hasRoute: Boolean get() = track?.hasRoute == true
+    /** Key of the emoji note: the ride start (the kart ride and its route share it), a merged ride its own file. */
+    val metaKey: String = when {
+        track?.merged == true -> "f${track.file}"
+        start > 0 -> "s$start"
+        track != null -> "f${track.file}"
+        else -> "e${esp?.id}"
+    }
+    /** Key under which a kart ride is hidden in the app (id + start: ids start again after DELETE ALL). */
+    val hideKey: String? = esp?.let { "e${it.id}_${it.epoch}" }
+    val emoji: String = emojis[metaKey] ?: track?.emoji ?: ""
     fun title(): String = name.ifEmpty { if (esp != null) "#${esp.id}" else tr("Ride", "Fahrt") }
+    fun label(): String = if (emoji.isNotEmpty()) "$emoji ${title()}" else title()
 }
 
 /** Kart rides + the app's routes, matched by the ride start (the route uses the kart's own start time). */
-private fun mergeRides(rides: List<Ride>, tracks: List<Track>): List<RideItem> {
+private fun mergeRides(rides: List<Ride>, tracks: List<Track>, meta: RideMeta): List<RideItem> {
     val used = HashSet<String>()
-    val items = rides.map { r ->
-        val t = if (r.epoch > 0) tracks.firstOrNull { it.file !in used && kotlin.math.abs(it.start - r.epoch) <= 3 } else null
+    val hidden = meta.hidden.toHashSet()
+    val emojis = meta.emoji.toMap()
+    val items = rides.filter { "e${it.id}_${it.epoch}" !in hidden }.map { r ->
+        val t = if (r.epoch > 0) tracks.firstOrNull { !it.merged && it.file !in used && kotlin.math.abs(it.start - r.epoch) <= 3 } else null
         if (t != null) used.add(t.file)
-        RideItem(r, t)
+        RideItem(r, t, emojis)
     }
-    return (items + tracks.filter { it.file !in used }.map { RideItem(null, it) }).sortedByDescending { it.start }
+    return (items + tracks.filter { it.file !in used }.map { RideItem(null, it, emojis) }).sortedByDescending { it.start }
+}
+
+/** Routes for the heat map: a merged ride replaces the rides it was made of, so no stretch counts twice. */
+private fun heatRoutes(items: List<RideItem>): List<Track> {
+    val routes = items.mapNotNull { it.track }.filter { it.hasRoute }
+    val files = routes.map { it.file }.toHashSet()
+    val mergedUsed = routes.filter { it.merged && it.src.any { f -> f !in files } }
+    val covered = mergedUsed.flatMap { it.src }.toHashSet()
+    return routes.filter { if (it.merged) it in mergedUsed else it.file !in covered }
+}
+
+/** Deleting: the app's routes are deleted, kart rides are hidden in the app (the kart can only delete all at once). */
+private fun deleteRides(a: MainActivity, list: List<RideItem>, routesOnly: Boolean) {
+    list.forEach { r -> r.track?.let { a.tracks.delete(it) } }
+    if (!routesOnly) a.meta.hide(list.mapNotNull { it.hideKey })
+}
+
+private fun setRideEmoji(a: MainActivity, list: List<RideItem>, e: String) {
+    a.meta.setEmoji(list.map { it.metaKey }, e)
+    list.forEach { r -> r.track?.let { a.tracks.save(it.withEmoji(e)) } }
+}
+
+/** Joins the routes in the given order into one new ride (only in the app). */
+private fun mergeSelected(a: MainActivity, ordered: List<RideItem>, name: String, deleteParts: Boolean) {
+    val parts = ordered.mapNotNull { it.track?.takeIf { t -> t.hasRoute } }
+    if (parts.size < 2) return
+    val emoji = ordered.firstOrNull { it.emoji.isNotEmpty() }?.emoji ?: ""
+    val t = Track.merge(parts, a.tracks.newFile(parts.first().start), name, emoji)
+    a.tracks.save(t)
+    if (emoji.isNotEmpty()) a.meta.setEmoji(listOf("f${t.file}"), emoji)
+    if (deleteParts) deleteRides(a, ordered.filter { it.hasRoute }, false)
+    a.toast(tr("${parts.size} rides joined into one", "${parts.size} Fahrten zu einer verbunden"))
 }
 
 /** One ride as a file object (same format as EXPORT on the web page). */
@@ -585,6 +635,7 @@ private fun rideJson(it: RideItem, speed: List<Double>): JSONObject {
     val o = it.track?.toJson() ?: JSONObject().put("track", org.json.JSONArray())
     o.put("name", it.name).put("start", it.start).put("distM", it.distM).put("durS", it.durS).put("movS", it.movS)
         .put("top", it.top10 / 10.0).put("avg", it.avg10 / 10.0)
+    if (it.emoji.isNotEmpty()) o.put("emoji", it.emoji) else o.remove("emoji")
     if (speed.isNotEmpty()) o.put("speed", org.json.JSONArray(speed.map { v -> (v * 2).roundToInt() / 2.0 }))
     return o
 }
@@ -615,6 +666,7 @@ private fun rideEndHint(mode: String): String = when (mode) {
     else -> tr("Every DISARM ends the ride, the next ARM starts a new one.", "Jedes Entschaerfen beendet die Fahrt, das naechste Scharfschalten startet eine neue.")
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun RidesScreen(a: MainActivity) {
     val m = a.model
@@ -624,7 +676,12 @@ fun RidesScreen(a: MainActivity) {
     var askEnd by remember { mutableStateOf(false) }
     var mapView by remember { mutableStateOf<Pair<String, List<Track>>?>(null) }
     var rename by remember { mutableStateOf<RideItem?>(null) }
-    var delRoute by remember { mutableStateOf<RideItem?>(null) }
+    var selecting by remember { mutableStateOf(false) }
+    val picked = remember { mutableStateListOf<String>() }
+    var askCleanup by remember { mutableStateOf(false) }
+    var askEmoji by remember { mutableStateOf<List<RideItem>?>(null) }
+    var askMerge by remember { mutableStateOf<List<RideItem>?>(null) }
+    var askDelete by remember { mutableStateOf<List<RideItem>?>(null) }
     val connected = a.linkState == BleLink.State.CONNECTED
 
     val mv = mapView
@@ -632,108 +689,154 @@ fun RidesScreen(a: MainActivity) {
 
     LaunchedEffect(Unit) { if (connected) a.send("RIDES_GET") }
     LaunchedEffect(s.rideCount, s.rideOn) { if (connected && !s.rideOn && s.rideCount != m.rides.size) a.send("RIDES_GET") }
-    val items = mergeRides(m.rides, a.tracks.list.toList())
+    val items = mergeRides(m.rides, a.tracks.list.toList(), a.meta)
+    val chosen = items.filter { it.key in picked }
+    fun toggle(k: String) { if (k in picked) picked.remove(k) else picked.add(k) }
+    fun endSelect() { selecting = false; picked.clear() }
+    BackHandler(enabled = selecting) { endSelect() }
     // open the newest ride right away
     val newest = items.firstOrNull()
     LaunchedEffect(newest?.key) {
-        if (sel.isEmpty() && newest != null) { sel = newest.key; newest.esp?.let { a.sendQuiet("RIDE_GET:${it.id}") } }
+        if (sel.isEmpty() && !selecting && newest != null) { sel = newest.key; newest.esp?.let { a.sendQuiet("RIDE_GET:${it.id}") } }
     }
     val inRide = tr("KM/H (MOVING)", "KM/H (IN FAHRT)")
-    Scroll {
-        Card(tr("Current ride", "Aktuelle Fahrt"), right = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (s.rideOn) TextButton(onClick = { askEnd = true }) { Text(tr("END RIDE", "FAHRT BEENDEN"), fontSize = 11.sp, color = CAccent) }
-                Text(if (s.rideOn) tr("RIDING", "FAEHRT") else tr("STOPPED", "STEHT"), color = if (s.rideOn) COk else CMuted, fontSize = 11.sp, fontFamily = Mono)
-            }
-        }) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Kpi(tr("DISTANCE", "STRECKE"), f2(s.rideDistM / 1000.0), "KM", Modifier.weight(1f))
-                Kpi(tr("TIME", "ZEIT"), dur(s.rideDurS), "MIN", Modifier.weight(1f))
-            }
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Kpi(tr("AVERAGE", "SCHNITT"), f1(s.rideAvg10 / 10.0), inRide, Modifier.weight(1f))
-                Kpi("TOP", f1(s.rideTop10 / 10.0), "KM/H", Modifier.weight(1f))
-            }
-            val (gt, gc) = gpsStatus(a)
-            Text(gt, color = gc, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
-        }
-
-        Card(tr("All rides", "Alle Fahrten"), right = { TextButton(onClick = { a.send("RIDES_GET") }) { Text(tr("REFRESH", "AKTUALISIEREN"), fontSize = 11.sp) } }) {
-            val mvS = m.rides.sumOf { it.movS }
-            val mm = m.rides.sumOf { it.distM }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Kpi(tr("ALL-TIME TOP", "TOP ALLER ZEITEN"), f1(s.allTop10 / 10.0), "KM/H", Modifier.weight(1f))
-                Kpi(tr("AVERAGE", "SCHNITT"), if (mvS > 0) f1(mm.toDouble() / mvS * 3.6) else "0.0", inRide, Modifier.weight(1f))
-            }
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Kpi(tr("RIDES", "FAHRTEN"), "${items.size}", tr("SAVED", "GESPEICHERT"), Modifier.weight(1f))
-                Kpi(tr("DISTANCE", "STRECKE"), f1(m.ridesTotalM / 1000.0), tr("KM (KART)", "KM (KART)"), Modifier.weight(1f))
-            }
-            Spacer(Modifier.height(8.dp))
-            val routes = items.mapNotNull { it.track }.filter { it.hasRoute }
-            Buttons(
-                Act(tr("IMPORT", "IMPORTIEREN"), true) { a.pickRideImport() },
-                Act(tr("EXPORT ALL", "ALLE EXPORTIEREN"), items.isNotEmpty()) {
-                    a.saveFile("letelemetryos_rides_${fileStamp(System.currentTimeMillis() / 1000)}.json",
-                        RideFiles.wrap(items.map { rideJson(it, it.track?.speed ?: emptyList()) }))
-                },
-                Act(tr("HEAT MAP", "HEATMAP"), routes.isNotEmpty()) { mapView = tr("All routes", "Alle Routen") to routes },
-            )
-            Spacer(Modifier.height(6.dp))
-            if (items.isEmpty()) Hint(tr("No rides yet - a ride is stored when it ends (min. 5 m).", "Noch keine Fahrten - eine Fahrt wird gespeichert, wenn sie endet (min. 5 m)."))
-            else Hint(tr("Tap a ride for its graph, map, name and export. 🗺 = with GPS route.", "Tippe auf eine Fahrt fuer Verlauf, Karte, Name und Export. 🗺 = mit GPS-Route."))
-            items.forEach { r ->
-                val open = r.key == sel
-                Row(
-                    Modifier.fillMaxWidth().background(if (open) CSurface2 else Color.Transparent, RoundedCornerShape(4.dp))
-                        .clickable { if (open) sel = "" else { sel = r.key; r.esp?.let { a.sendQuiet("RIDE_GET:${it.id}") } } }
-                        .padding(vertical = 10.dp, horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val st = TextStyle(fontSize = 11.sp, fontFamily = Mono, color = CText)
-                    Column(Modifier.weight(1.8f)) {
-                        Text((if (r.hasRoute) "🗺 " else "") + r.title(), style = st.copy(color = if (r.name.isNotEmpty()) CAccent else CText), maxLines = 1)
-                        Text(date(r.start), style = st.copy(color = CMuted, fontSize = 10.sp))
+    Column(Modifier.fillMaxSize()) {
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            Scroll {
+                Card(tr("Current ride", "Aktuelle Fahrt"), right = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (s.rideOn) TextButton(onClick = { askEnd = true }) { Text(tr("END RIDE", "FAHRT BEENDEN"), fontSize = 11.sp, color = CAccent) }
+                        Text(if (s.rideOn) tr("RIDING", "FAEHRT") else tr("STOPPED", "STEHT"), color = if (s.rideOn) COk else CMuted, fontSize = 11.sp, fontFamily = Mono)
                     }
-                    Text("${f2(r.distM / 1000.0)} km", style = st, modifier = Modifier.weight(1.1f))
-                    Text(dur(r.durS), style = st, modifier = Modifier.weight(0.9f))
-                    Text("▲${f1(r.top10 / 10.0)}", style = st, modifier = Modifier.weight(0.9f))
-                    Text(if (open) "▾" else "›", color = CAccent, fontSize = 16.sp)
+                }) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Kpi(tr("DISTANCE", "STRECKE"), f2(s.rideDistM / 1000.0), "KM", Modifier.weight(1f))
+                        Kpi(tr("TIME", "ZEIT"), dur(s.rideDurS), "MIN", Modifier.weight(1f))
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Kpi(tr("AVERAGE", "SCHNITT"), f1(s.rideAvg10 / 10.0), inRide, Modifier.weight(1f))
+                        Kpi("TOP", f1(s.rideTop10 / 10.0), "KM/H", Modifier.weight(1f))
+                    }
+                    val (gt, gc) = gpsStatus(a)
+                    Text(gt, color = gc, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
                 }
-                if (open) RideDetail(a, r, onMap = { mapView = r.title() + " · " + date(r.start) to listOf(r.track!!) },
-                                     onRename = { rename = r }, onDelRoute = { delRoute = r })
+
+                Card(tr("All rides", "Alle Fahrten"), right = { TextButton(onClick = { a.send("RIDES_GET") }) { Text(tr("REFRESH", "AKTUALISIEREN"), fontSize = 11.sp) } }) {
+                    val mvS = m.rides.sumOf { it.movS }
+                    val mm = m.rides.sumOf { it.distM }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Kpi(tr("ALL-TIME TOP", "TOP ALLER ZEITEN"), f1(s.allTop10 / 10.0), "KM/H", Modifier.weight(1f))
+                        Kpi(tr("AVERAGE", "SCHNITT"), if (mvS > 0) f1(mm.toDouble() / mvS * 3.6) else "0.0", inRide, Modifier.weight(1f))
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Kpi(tr("RIDES", "FAHRTEN"), "${items.size}", tr("SAVED", "GESPEICHERT"), Modifier.weight(1f))
+                        Kpi(tr("DISTANCE", "STRECKE"), f1(m.ridesTotalM / 1000.0), tr("KM (KART)", "KM (KART)"), Modifier.weight(1f))
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    val heat = heatRoutes(items)
+                    Buttons(
+                        Act(tr("IMPORT", "IMPORTIEREN"), true) { a.pickRideImport() },
+                        Act(tr("EXPORT ALL", "ALLE EXPORTIEREN"), items.isNotEmpty()) {
+                            a.saveFile("letelemetryos_rides_${fileStamp(System.currentTimeMillis() / 1000)}.json",
+                                RideFiles.wrap(items.map { rideJson(it, it.track?.speed ?: emptyList()) }))
+                        },
+                        Act(tr("HEAT MAP", "HEATMAP"), heat.isNotEmpty()) { mapView = tr("All routes", "Alle Routen") to heat },
+                    )
+                    Buttons(
+                        Act(tr("SELECT", "AUSWAEHLEN"), items.isNotEmpty() && !selecting) { selecting = true; picked.clear(); sel = "" },
+                        Act(tr("CLEAN UP", "AUFRAEUMEN"), items.isNotEmpty()) { askCleanup = true },
+                        primaryLast = false,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    if (items.isEmpty()) Hint(tr("No rides yet - a ride is stored when it ends (min. 5 m).", "Noch keine Fahrten - eine Fahrt wird gespeichert, wenn sie endet (min. 5 m)."))
+                    else if (selecting) Hint(tr("Tap rides to select them. Back or DONE ends the selection.", "Tippe Fahrten an, um sie auszuwaehlen. Zurueck oder FERTIG beendet die Auswahl."))
+                    else Hint(tr("Tap a ride for its graph, map, name and export, hold it to select several. 🗺 = with GPS route.",
+                                 "Tippe auf eine Fahrt fuer Verlauf, Karte, Name und Export, halte sie gedrueckt fuer Mehrfachauswahl. 🗺 = mit GPS-Route."))
+                    items.forEach { r ->
+                        val open = r.key == sel && !selecting
+                        val on = r.key in picked
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .background(if (on || open) CSel else Color.Transparent)
+                                .combinedClickable(
+                                    onClick = {
+                                        if (selecting) toggle(r.key)
+                                        else if (open) sel = ""
+                                        else { sel = r.key; r.esp?.let { a.sendQuiet("RIDE_GET:${it.id}") } }
+                                    },
+                                    onLongClick = { if (!selecting) { selecting = true; picked.clear(); sel = "" }; toggle(r.key) },
+                                )
+                                .padding(vertical = 10.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (selecting) { TickBox(on); Spacer(Modifier.width(8.dp)) }
+                            val st = TextStyle(fontSize = 11.sp, fontFamily = Mono, color = CText)
+                            Column(Modifier.weight(1.8f)) {
+                                Text((if (r.hasRoute) "🗺 " else "") + r.label(), style = st.copy(color = if (open || on) CAccent else if (r.name.isNotEmpty()) CText else CMuted), maxLines = 1)
+                                Text(date(r.start) + (if (r.track?.merged == true) tr("  · joined", "  · verbunden") else ""), style = st.copy(color = CMuted, fontSize = 10.sp))
+                            }
+                            Text("${f2(r.distM / 1000.0)} km", style = st, modifier = Modifier.weight(1.1f))
+                            Text(dur(r.durS), style = st, modifier = Modifier.weight(0.9f))
+                            Text("▲${f1(r.top10 / 10.0)}", style = st, modifier = Modifier.weight(0.9f))
+                            if (!selecting) Text(if (open) "▾" else "›", color = CAccent, fontSize = 16.sp)
+                        }
+                        if (open) RideDetail(a, r, onMap = { mapView = r.label() + " · " + date(r.start) to listOf(r.track!!) },
+                                             onRename = { rename = r }, onEmoji = { askEmoji = listOf(r) }, onDelete = { askDelete = listOf(r) })
+                        Rule()
+                    }
+                }
+
+                RideEndCard(a)
+
+                Card(tr("GPS route (phone)", "GPS-Route (Handy)")) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Label(tr("Record the GPS route of each ride", "GPS-Route jeder Fahrt aufzeichnen"), Modifier.weight(1f))
+                        Switch(checked = a.gpsEnabled, onCheckedChange = { a.setGps(it) })
+                    }
+                    val (gt, gc) = gpsStatus(a)
+                    Text(gt, color = gc, fontSize = 11.sp, modifier = Modifier.padding(vertical = 4.dp))
+                    Hint(tr("While the app is connected over Bluetooth, the phone records where the kart drives (only while armed), with the kart's own speed. Routes are stored in the app - the ESP has no room for them. The web page cannot do this: browsers give the location only to HTTPS pages.",
+                            "Solange die App per Bluetooth verbunden ist, zeichnet das Handy auf, wo das Kart faehrt (nur im scharfen Zustand), mit der Geschwindigkeit vom Kart. Die Routen liegen in der App - auf dem ESP ist dafuer kein Platz. Die Webseite kann das nicht: Browser geben den Standort nur an HTTPS-Seiten."))
+                }
+
+                Card(tr("Storage", "Speicher")) {
+                    Buttons(Act(tr("DELETE ALL ON THE KART", "ALLE AUF DEM KART LOESCHEN"), m.whyArmed == null && connected) { askClear = true }, primaryLast = false)
+                    Why(m.whyArmed)
+                    if (a.meta.hidden.isNotEmpty()) {
+                        Buttons(Act(tr("SHOW HIDDEN KART RIDES (${a.meta.hidden.size})", "AUSGEBLENDETE KART-FAHRTEN ZEIGEN (${a.meta.hidden.size})"), true) { a.meta.showAll() }, primaryLast = false)
+                    }
+                    Hint(tr("The kart keeps the latest 100 rides (summary and name), the latest 20 also their speed graph (up to 1 h). The GPS routes in the app stay until you delete them. Deleting a kart ride in the app only hides it here - the kart can only delete all rides at once.",
+                            "Das Kart behaelt die neuesten 100 Fahrten (Zusammenfassung und Name), die neuesten 20 auch den Verlauf (bis 1 h). Die GPS-Routen in der App bleiben, bis du sie loeschst. Eine Kart-Fahrt in der App loeschen blendet sie nur hier aus - das Kart kann nur alle Fahrten auf einmal loeschen."))
+                }
             }
         }
-
-        RideEndCard(a)
-
-        Card(tr("GPS route (phone)", "GPS-Route (Handy)")) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Label(tr("Record the GPS route of each ride", "GPS-Route jeder Fahrt aufzeichnen"), Modifier.weight(1f))
-                Switch(checked = a.gpsEnabled, onCheckedChange = { a.setGps(it) })
-            }
-            val (gt, gc) = gpsStatus(a)
-            Text(gt, color = gc, fontSize = 11.sp, modifier = Modifier.padding(vertical = 4.dp))
-            Hint(tr("While the app is connected over Bluetooth, the phone records where the kart drives (only while armed), with the kart's own speed. Routes are stored in the app - the ESP has no room for them. The web page cannot do this: browsers give the location only to HTTPS pages.",
-                    "Solange die App per Bluetooth verbunden ist, zeichnet das Handy auf, wo das Kart faehrt (nur im scharfen Zustand), mit der Geschwindigkeit vom Kart. Die Routen liegen in der App - auf dem ESP ist dafuer kein Platz. Die Webseite kann das nicht: Browser geben den Standort nur an HTTPS-Seiten."))
-        }
-
-        Card(tr("Storage", "Speicher")) {
-            Buttons(Act(tr("DELETE ALL ON THE KART", "ALLE AUF DEM KART LOESCHEN"), m.whyArmed == null && connected) { askClear = true }, primaryLast = false)
-            Why(m.whyArmed)
-            Hint(tr("The kart keeps the latest 100 rides (summary and name), the latest 20 also their speed graph (up to 1 h). The GPS routes in the app stay until you delete them.",
-                    "Das Kart behaelt die neuesten 100 Fahrten (Zusammenfassung und Name), die neuesten 20 auch den Verlauf (bis 1 h). Die GPS-Routen in der App bleiben, bis du sie loeschst."))
-        }
+        if (selecting) SelectBar(
+            n = chosen.size, total = items.size,
+            canMerge = chosen.count { it.hasRoute } >= 2,
+            onAll = { picked.clear(); picked.addAll(items.map { it.key }) },
+            onNone = { picked.clear() },
+            onEmoji = { askEmoji = chosen },
+            onMerge = { askMerge = chosen },
+            onDelete = { askDelete = chosen },
+            onDone = { endSelect() },
+        )
     }
     if (askClear) Confirm(tr("Delete ALL rides stored on the kart? (The GPS routes in the app stay.)", "ALLE auf dem Kart gespeicherten Fahrten loeschen? (Die GPS-Routen in der App bleiben.)"),
         { a.send("RIDES_CLEAR"); sel = "" }, { askClear = false })
     if (askEnd) Confirm(tr("End the current ride now?", "Aktuelle Fahrt jetzt beenden?"), { a.send("RIDE_END") }, { askEnd = false })
-    delRoute?.let { r ->
-        Confirm(tr("Delete the GPS route of this ride from the app?", "GPS-Route dieser Fahrt aus der App loeschen?") +
-                (if (r.esp == null) tr(" The ride is only in the app - it is gone then.", " Die Fahrt gibt es nur in der App - sie ist dann weg.") else ""),
-            { r.track?.let { a.tracks.delete(it) }; if (r.esp == null) sel = "" }, { delRoute = null })
+    if (askCleanup) CleanupDialog(items,
+        onPick = { list -> selecting = true; sel = ""; picked.clear(); picked.addAll(list.map { it.key }) },
+        onDelete = { list -> askDelete = list },
+        onDismiss = { askCleanup = false })
+    askDelete?.let { list ->
+        DeleteDialog(list, onDelete = { routesOnly -> deleteRides(a, list, routesOnly); picked.removeAll(list.map { it.key }.toSet()); if (list.any { it.key == sel }) sel = "" },
+                     onDismiss = { askDelete = null })
+    }
+    askEmoji?.let { list -> EmojiDialog(list, onPick = { e -> setRideEmoji(a, list, e) }, onDismiss = { askEmoji = null }) }
+    askMerge?.let { list ->
+        MergeDialog(list, onMerge = { ordered, name, del -> mergeSelected(a, ordered, name, del); endSelect() }, onDismiss = { askMerge = null })
     }
     rename?.let { r -> RenameDialog(a, r) { rename = null } }
 }
@@ -759,7 +862,8 @@ private fun RenameDialog(a: MainActivity, r: RideItem, onDone: () -> Unit) {
             Column {
                 OutlinedTextField(value = text, onValueChange = { if (it.length <= 27) text = it }, singleLine = true,
                     placeholder = { Text(r.title()) }, textStyle = TextStyle(fontSize = 15.sp, color = CText))
-                Hint(tr("Empty = only the number. Stored on the kart (web page and app) and with the route.", "Leer = nur die Nummer. Wird auf dem Kart (Webseite und App) und bei der Route gespeichert."))
+                Hint(tr("Empty = only the number. Stored on the kart (web page and app) and with the route. The emoji is set with EMOJI.",
+                        "Leer = nur die Nummer. Wird auf dem Kart (Webseite und App) und bei der Route gespeichert. Das Emoji setzt du mit EMOJI."))
                 Why(why)
             }
         },
@@ -835,7 +939,7 @@ private fun ChannelGrid(ch: List<Int>, rcOk: Boolean, form: Form) {
 }
 
 @Composable
-private fun RideDetail(a: MainActivity, r: RideItem, onMap: () -> Unit, onRename: () -> Unit, onDelRoute: () -> Unit) {
+private fun RideDetail(a: MainActivity, r: RideItem, onMap: () -> Unit, onRename: () -> Unit, onEmoji: () -> Unit, onDelete: () -> Unit) {
     val m = a.model
     Column(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 10.dp)) {
         Text(
@@ -855,18 +959,20 @@ private fun RideDetail(a: MainActivity, r: RideItem, onMap: () -> Unit, onRename
         } else {
             Hint(tr("No speed graph stored for this ride any more (the kart keeps the latest 20).", "Fuer diese Fahrt ist kein Verlauf mehr gespeichert (das Kart behaelt die neuesten 20)."))
         }
+        if (r.track?.merged == true) Hint(tr("Joined from ${r.track.src.size} rides (only in the app).", "Aus ${r.track.src.size} Fahrten verbunden (nur in der App)."))
         if (!r.hasRoute) Hint(tr("No GPS route for this ride (the app was not connected, or GPS was off).", "Keine GPS-Route fuer diese Fahrt (App war nicht verbunden oder GPS aus)."))
-        val title = r.title()
+        val title = r.label()
         Buttons(
             Act(tr("RENAME", "UMBENENNEN"), true, onRename),
+            Act("EMOJI", true, onEmoji),
+            Act(tr("MAP", "KARTE"), r.hasRoute, onMap),
+        )
+        Buttons(
+            Act(tr("DELETE", "LOESCHEN"), true, onDelete),
             Act(tr("EXPORT", "EXPORT"), true) {
                 a.saveFile("ride_${fileStamp(r.start)}.json", RideFiles.wrap(listOf(rideJson(r, speed))))
             },
-            Act(tr("MAP", "KARTE"), r.hasRoute, onMap),
-        )
-        if (r.track != null) Buttons(
-            Act(tr("DELETE ROUTE", "ROUTE LOESCHEN"), true, onDelRoute),
-            Act("GPX", r.hasRoute) { a.saveGpxFile("ride_${fileStamp(r.start)}.gpx", RideFiles.gpx(r.track, title)) },
+            Act("GPX", r.hasRoute) { r.track?.let { tk -> a.saveGpxFile("ride_${fileStamp(r.start)}.gpx", RideFiles.gpx(tk, title)) } },
             primaryLast = false,
         )
     }
@@ -903,7 +1009,7 @@ fun ConsoleScreen(a: MainActivity) {
             Button(onClick = {
                 val c = cmd.trim()
                 if (c.isNotEmpty()) { m.addLog("> $c"); a.send("CMD:$c"); cmd = "" }
-            }, colors = ButtonDefaults.buttonColors(containerColor = CAccent, contentColor = Color(0xFF111111))) { Text(tr("SEND", "SENDEN")) }
+            }, colors = ButtonDefaults.buttonColors(containerColor = CAccent, contentColor = COnAccent)) { Text(tr("SEND", "SENDEN")) }
         }
     }
 }

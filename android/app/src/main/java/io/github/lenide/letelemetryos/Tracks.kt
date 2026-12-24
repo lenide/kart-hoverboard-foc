@@ -12,6 +12,7 @@ import android.util.Xml
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import org.json.JSONArray
@@ -51,10 +52,14 @@ class Track(
     val points: List<TrackPoint>,
     val speed: List<Double>,
     val distM: Int, val durS: Int, val movS: Int, val top10: Int, val avg10: Int,
+    val emoji: String = "",          // prefix chosen in the app ("" = none), only in the app
+    val src: List<String> = emptyList(),   // merged ride: files of the rides it was made of (empty = a normal ride)
 ) {
     val hasRoute: Boolean get() = points.size >= 2
+    val merged: Boolean get() = src.isNotEmpty()
 
-    fun withName(n: String) = Track(file, start, n, points, speed, distM, durS, movS, top10, avg10)
+    fun withName(n: String) = Track(file, start, n, points, speed, distM, durS, movS, top10, avg10, emoji, src)
+    fun withEmoji(e: String) = Track(file, start, name, points, speed, distM, durS, movS, top10, avg10, e, src)
 
     fun toJson(): JSONObject {
         val sp = JSONArray()
@@ -64,8 +69,11 @@ class Track(
             tr.put(JSONArray().put((p.t * 10).roundToInt() / 10.0).put(r6(p.lat)).put(r6(p.lon))
                 .put((p.kmh * 10).roundToInt() / 10.0).put(p.acc.roundToInt()))
         }
-        return JSONObject().put("name", name).put("start", start).put("distM", distM).put("durS", durS).put("movS", movS)
+        val o = JSONObject().put("name", name).put("start", start).put("distM", distM).put("durS", durS).put("movS", movS)
             .put("top", top10 / 10.0).put("avg", avg10 / 10.0).put("speed", sp).put("track", tr)
+        if (emoji.isNotEmpty()) o.put("emoji", emoji)
+        if (src.isNotEmpty()) o.put("src", JSONArray(src))
+        return o
     }
 
     companion object {
@@ -112,9 +120,69 @@ class Track(
                 val a = tr.optJSONArray(i) ?: continue
                 pts.add(TrackPoint(a.optDouble(0), a.optDouble(1), a.optDouble(2), a.optDouble(3, 0.0), a.optDouble(4, 0.0)))
             }
-            return build(file, o.optLong("start"), o.optString("name"), pts, speed, o)
+            val b = build(file, o.optLong("start"), o.optString("name"), pts, speed, o)
+            val sa = o.optJSONArray("src")
+            val src = if (sa == null) emptyList() else (0 until sa.length()).map { sa.optString(it) }.filter { it.isNotEmpty() }
+            return Track(b.file, b.start, b.name, b.points, b.speed, b.distM, b.durS, b.movS, b.top10, b.avg10, o.optString("emoji"), src)
+        }
+
+        /** Pause put between two merged parts: longer than the 20 s the map treats as a pause, so no line joins them. */
+        private const val MERGE_GAP_S = 25.0
+
+        /**
+         * One ride made of several, in the given order: the routes one after the other (each part shifted in time to
+         * start after the one before), speed traces joined, totals added up. The start is the first part's start.
+         */
+        fun merge(parts: List<Track>, file: String, name: String, emoji: String): Track {
+            val pts = ArrayList<TrackPoint>()
+            val spd = ArrayList<Double>()
+            var end = 0.0
+            parts.forEachIndexed { k, t ->
+                if (t.points.isEmpty()) return@forEachIndexed
+                val off = (if (k == 0 || pts.isEmpty()) 0.0 else end + MERGE_GAP_S) - t.points.first().t
+                t.points.forEach { p -> pts.add(TrackPoint(p.t + off, p.lat, p.lon, p.kmh, p.acc)) }
+                end = pts.last().t
+            }
+            val allSpeed = parts.all { it.speed.isNotEmpty() }
+            if (allSpeed) parts.forEach { spd.addAll(it.speed) }
+            val distM = parts.sumOf { it.distM }
+            val movS = parts.sumOf { it.movS }
+            val given = JSONObject().put("distM", distM).put("durS", parts.sumOf { it.durS }).put("movS", movS)
+                .put("top", parts.maxOf { it.top10 } / 10.0)
+                .put("avg", if (movS > 0) distM.toDouble() / movS * 3.6 else 0.0)
+            val b = build(file, parts.first().start, name, pts, spd, given)
+            return Track(b.file, b.start, b.name, b.points, b.speed, b.distM, b.durS, b.movS, b.top10, b.avg10, emoji, parts.map { it.file })
         }
     }
+}
+
+/**
+ * The app's own notes on rides that are not in the ride files: the emoji of rides that exist only on the kart, and
+ * the kart rides hidden in the app (the kart can only delete all rides at once, so "delete" hides them here).
+ */
+class RideMeta(ctx: Context) {
+    private val sp = ctx.getSharedPreferences("ridemeta", Context.MODE_PRIVATE)
+    val emoji = mutableStateMapOf<String, String>()
+    val hidden = mutableStateListOf<String>()
+
+    init {
+        try {
+            val e = JSONObject(sp.getString("emoji", "{}") ?: "{}")
+            e.keys().forEach { k -> emoji[k] = e.optString(k) }
+            val h = JSONArray(sp.getString("hidden", "[]") ?: "[]")
+            for (i in 0 until h.length()) hidden.add(h.optString(i))
+        } catch (_: Exception) { }
+    }
+
+    private fun store() {
+        val e = JSONObject()
+        emoji.forEach { (k, v) -> e.put(k, v) }
+        sp.edit().putString("emoji", e.toString()).putString("hidden", JSONArray(hidden.toList()).toString()).apply()
+    }
+
+    fun setEmoji(keys: Collection<String>, e: String) { keys.forEach { emoji[it] = e }; store() }
+    fun hide(keys: Collection<String>) { keys.forEach { if (it !in hidden) hidden.add(it) }; store() }
+    fun showAll() { hidden.clear(); store() }
 }
 
 /** The app's own ride files: filesDir/tracks/<start>_<n>.json */
@@ -140,7 +208,8 @@ class TrackStore(ctx: Context) {
         return "${base}_$n.json"
     }
 
-    fun byStart(start: Long): Track? = if (start <= 0) null else list.firstOrNull { it.start == start }
+    /** The route recorded for the kart ride with this start (never a merged ride, which shares its first part's start). */
+    fun byStart(start: Long): Track? = if (start <= 0) null else list.firstOrNull { it.start == start && !it.merged }
 
     fun save(t: Track) {
         try { File(dir, t.file).writeText(t.toJson().toString()) } catch (_: Exception) { return }
@@ -330,7 +399,9 @@ class GpsRecorder(ctx: Context, private val store: TrackStore) : LocationListene
 
     private fun save() {
         if (pts.size < 2) return                          // no route: the kart has the ride anyway
-        store.save(Track.build(file, start, store.list.firstOrNull { it.file == file }?.name ?: name, ArrayList(pts), ArrayList(spd)))
+        val old = store.list.firstOrNull { it.file == file }          // keeps a name / emoji given while it is recorded
+        val t = Track.build(file, start, old?.name ?: name, ArrayList(pts), ArrayList(spd))
+        store.save(if (old != null && old.emoji.isNotEmpty()) t.withEmoji(old.emoji) else t)
     }
 
     override fun onLocationChanged(l: Location) {
